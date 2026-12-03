@@ -179,7 +179,7 @@ pub struct SdpaPrefillSpec {
     pub shape: SdpaShape,
     /// Requests per block. **Emission constant**: register allocation
     /// depends on it. A prompt of `m` rows is processed in `m / rows` blocks, the
-    /// remainder being handled by the decode kernel.
+    /// remainder by the same spec compiled for its rows (x86-64, `execution/attention.rs`).
     pub rows: usize,
     /// Distance, in u16, between two lines of `q` — it's `n_heads · head_dim`
     /// of the scheduler. Fixed at load time, so an immediate offset

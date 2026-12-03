@@ -52,11 +52,22 @@ pub fn head_kernel(sdpa: &CompiledSdpa) -> Result<GeneratedKernel, ExecutionErro
 
 /// Emit `(call: *const AttentionCall, task: usize, worker_scores: *mut f32)`.
 /// The caller reserves `ceil(rows / chunk_rows) * heads` tasks. Chunk rows are
-/// those of the supplied prefill kernel, or one without it.
+/// those of the supplied prefill kernel, or one without it. Every tile takes the block kernel
+/// compiled for its rows ([`crate::jit::sdpa::tail_min`]).
 pub fn tile_selector(
     sdpa: &CompiledSdpa,
     prefill: Option<&CompiledSdpaPrefill>,
     spec: AttentionSpec,
+) -> Result<GeneratedKernel, ExecutionError> {
+    tile_selector_with(sdpa, prefill, spec, crate::jit::sdpa::tail_min())
+}
+
+/// [`tile_selector`] with `tail_min` given (the measuring arms of one process).
+pub(crate) fn tile_selector_with(
+    sdpa: &CompiledSdpa,
+    prefill: Option<&CompiledSdpaPrefill>,
+    spec: AttentionSpec,
+    tail_min: usize,
 ) -> Result<GeneratedKernel, ExecutionError> {
     if spec.heads == 0
         || spec.gqa == 0
@@ -135,30 +146,213 @@ pub fn tile_selector(
     }
     let chunk_rows = prefill.map_or(1, CompiledSdpaPrefill::rows);
     let head = head_kernel(sdpa)?;
-    let block = prefill.map(CompiledSdpaPrefill::lowering_bytes);
-    emit_selector(spec, chunk_rows, head, block)
+    let blocks = prefill.map_or_else(Vec::new, block_variants);
+    emit_selector(spec, chunk_rows, head, blocks, tail_min.max(1))
 }
 
+/// The bytes of the block kernels of `prefill`'s spec for `1..=rows` rows, index `r − 1`
+/// ([`crate::jit::sdpa::prefill_variants`]).
+fn block_variants(prefill: &CompiledSdpaPrefill) -> Vec<Option<Vec<u8>>> {
+    crate::jit::sdpa::prefill_variants(prefill)
+        .iter()
+        .map(|p| p.as_ref().map(|p| p.lowering_bytes()))
+        .collect()
+}
+
+/// The selector with a head kernel that only returns: a row it would serve keeps the output it had.
+/// The tests prove with it that every tile of a pass takes a block kernel.
+#[cfg(test)]
+pub(crate) fn tile_selector_blocks_only(
+    prefill: &CompiledSdpaPrefill,
+    spec: AttentionSpec,
+) -> Result<GeneratedKernel, ExecutionError> {
+    emit_selector(
+        spec,
+        prefill.rows(),
+        GeneratedKernel::ret()?,
+        block_variants(prefill),
+        1,
+    )
+}
+
+/// The row kernel over the rows `[r13, r14)` of query head r12 (KV head r15), then a jump to
+/// `done`.
+fn emit_rows(
+    a: &mut CodeAssembler,
+    spec: AttentionSpec,
+    head_label: CodeLabel,
+    done: CodeLabel,
+) -> Result<(), iced_x86::IcedError> {
+    let mut row_loop = a.create_label();
+    a.set_label(&mut row_loop)?;
+    a.mov(
+        rax,
+        qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
+    )?;
+    a.mov(r9, qword_ptr(rax))?;
+    // R9 = visible keys: the causal past plus the row itself.
+    a.add(r9, r13)?;
+    a.inc(r9)?;
+    // R10 = byte offset of this KV head: every cache starts at position 0.
+    a.mov(
+        r10,
+        qword_ptr(rbx + std::mem::offset_of!(AttentionCall, kv_stride) as i32),
+    )?;
+    a.imul_2(r10, r15)?;
+    a.shl(r10, 1)?;
+    if spec.window > 0 {
+        // A sliding window: the last `window` keys. r11 = min(n, window); the key and value
+        // pointers move by the keys before the window.
+        a.mov(r11, spec.window as u64)?;
+        a.cmp(r9, r11)?;
+        a.cmovb(r11, r9)?;
+        a.mov(rax, r9)?;
+        a.sub(rax, r11)?;
+        if spec.whole_block {
+            // The keys up to the end of the block, from the row's window start (rax); with `ahead`,
+            // up to `ahead` keys past the row at most (rcx, free until `arguments`).
+            if spec.ahead > 0 {
+                a.lea(rcx, ptr(r9 + spec.ahead as i32))?;
+            }
+            block_end(a, r9)?;
+            if spec.ahead > 0 {
+                a.cmp(r9, rcx)?;
+                a.cmova(r9, rcx)?;
+            }
+            a.sub(r9, rax)?;
+        } else {
+            a.mov(r9, r11)?;
+        }
+        a.imul_3(rax, rax, (2 * spec.head_dim) as i32)?;
+        a.add(r10, rax)?;
+    } else if spec.segments {
+        a.mov(
+            r11,
+            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, segments) as i32),
+        )?;
+        segment_keys(a, spec)?;
+    } else if spec.whole_block {
+        block_end(a, r9)?;
+    }
+    arguments(a, spec)?;
+    a.call(head_label)?;
+    a.inc(r13)?;
+    a.cmp(r13, r14)?;
+    a.jb(row_loop)?;
+    a.jmp(done)
+}
+
+/// The rows `[r13, r14)` of query head r12 (KV head r15), their count in `[rsp + 16]`: the block
+/// kernel compiled for that count, or the row kernel when there is none (`blocks[count − 1]`
+/// absent, or fewer than `tail_min` rows). Then a jump to `done`.
+fn emit_tile(
+    a: &mut CodeAssembler,
+    spec: AttentionSpec,
+    blocks: &[Option<Vec<u8>>],
+    block_labels: &[CodeLabel],
+    tail_min: usize,
+    head_label: CodeLabel,
+    done: CodeLabel,
+) -> Result<(), iced_x86::IcedError> {
+    // A full tile always takes its block kernel: `tail_min` bounds the partial ones only.
+    let tail_min = tail_min.min(blocks.len());
+    let mut rows = a.create_label();
+    let count = qword_ptr(rsp + 16);
+    if tail_min > 1 {
+        a.cmp(count, tail_min as i32)?;
+        a.jb(rows)?;
+    }
+    for (i, b) in blocks.iter().enumerate() {
+        if b.is_none() && i + 1 >= tail_min {
+            a.cmp(count, (i + 1) as i32)?;
+            a.je(rows)?;
+        }
+    }
+    a.mov(
+        r10,
+        qword_ptr(rbx + std::mem::offset_of!(AttentionCall, kv_stride) as i32),
+    )?;
+    a.imul_2(r10, r15)?;
+    a.shl(r10, 1)?;
+    if spec.segments {
+        // The tile's rows are in one input: its keys.
+        a.mov(
+            r11,
+            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, segments) as i32),
+        )?;
+        segment_keys(a, spec)?;
+    } else if spec.whole_block && spec.window > 0 {
+        // The bidirectional window: the tile's absolute `past` as for a causal window, the end of
+        // the keys in rax (`arguments` leaves it).
+        a.mov(
+            rax,
+            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
+        )?;
+        a.mov(r9, qword_ptr(rax))?;
+        a.add(r9, r13)?;
+        block_end(a, rax)?;
+    } else if spec.whole_block {
+        // The block kernel without the mask takes the keys every row sees.
+        block_end(a, r9)?;
+    } else {
+        a.mov(
+            rax,
+            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
+        )?;
+        a.mov(r9, qword_ptr(rax))?;
+        a.add(r9, r13)?;
+    }
+    arguments(a, spec)?;
+    // The kernel of the count, the full tile's first: the commonest.
+    let present: Vec<usize> = (0..blocks.len())
+        .rev()
+        .filter(|&i| blocks[i].is_some() && i + 1 >= tail_min)
+        .collect();
+    for (n, &i) in present.iter().enumerate() {
+        if n + 1 < present.len() {
+            let mut next = a.create_label();
+            a.cmp(count, (i + 1) as i32)?;
+            a.jne(next)?;
+            a.call(block_labels[i])?;
+            a.jmp(done)?;
+            a.set_label(&mut next)?;
+        } else {
+            a.call(block_labels[i])?;
+            a.jmp(done)?;
+        }
+    }
+    a.set_label(&mut rows)?;
+    a.nop()?;
+    emit_rows(a, spec, head_label, done)
+}
+
+/// Each task: query head r12 (or the query heads of KV head r15 in turn, `kv_task`) over the chunk
+/// `[r13, r14)` of `chunk_rows` rows, the last chunk partial. With block kernels (`blocks[r − 1]`
+/// for `r` rows), every tile takes the one of its count; with `segments`, a chunk across inputs is
+/// cut where an input starts, each part the kernel of its count on its input's keys. Without them,
+/// the row kernel row by row.
 fn emit_selector(
     spec: AttentionSpec,
     chunk_rows: usize,
     head: GeneratedKernel,
-    block: Option<Vec<u8>>,
+    blocks: Vec<Option<Vec<u8>>>,
+    tail_min: usize,
 ) -> Result<GeneratedKernel, ExecutionError> {
     let mut a = CodeAssembler::new(64).map_err(err)?;
     let mut head_label = a.create_label();
-    let mut block_label = a.create_label();
+    let mut block_labels: Vec<CodeLabel> = blocks.iter().map(|_| a.create_label()).collect();
+    let has_block = blocks.last().is_some_and(Option::is_some);
+    let labels = block_labels.clone();
     let emit = |a: &mut CodeAssembler| -> Result<(), iced_x86::IcedError> {
         let mut exit = a.create_label();
-        let mut tail = a.create_label();
-        let mut row_loop = a.create_label();
         let mut head_loop = a.create_label();
         let mut next_head = a.create_label();
         for reg in [rbx, rbp, r12, r13, r14, r15] {
             a.push(reg)?;
         }
-        // [rsp]: the end of the query heads of a `kv_task`; [rsp + 8]: the first row of the chunk.
-        a.sub(rsp, 24)?;
+        // [rsp]: the end of the query heads of a `kv_task`; [rsp + 8]: the first row of the chunk; [rsp + 16]: the
+        // rows of a tile; [rsp + 24]: the end of the chunk while its parts run (`segments`).
+        a.sub(rsp, 40)?;
         a.mov(rbx, rdi)?;
         a.mov(rbp, rdx)?;
         a.mov(
@@ -211,111 +405,46 @@ fn emit_selector(
         a.mov(r15, rax)?;
         a.set_label(&mut head_loop)?;
         a.mov(r13, qword_ptr(rsp + 8))?;
-        if block.is_some() {
-            a.mov(rax, r14)?;
-            a.sub(rax, r13)?;
-            a.cmp(rax, chunk_rows as i32)?;
-            a.jne(tail)?;
-            a.mov(
-                r10,
-                qword_ptr(rbx + std::mem::offset_of!(AttentionCall, kv_stride) as i32),
-            )?;
-            a.imul_2(r10, r15)?;
-            a.shl(r10, 1)?;
-            if spec.segments {
-                // The chunk's rows in one input: its keys; across two, the row kernel.
-                a.mov(
-                    r11,
-                    qword_ptr(rbx + std::mem::offset_of!(AttentionCall, segments) as i32),
-                )?;
-                a.mov(eax, dword_ptr(r11 + r13 * 8))?;
-                a.mov(ecx, dword_ptr(r11 + r14 * 8 - 8))?;
-                a.cmp(eax, ecx)?;
-                a.jne(tail)?;
-                segment_keys(a, spec)?;
-            } else if spec.whole_block && spec.window > 0 {
-                // The bidirectional window: the chunk's absolute `past` as for a causal window, the
-                // end of the keys in rax (`arguments` leaves it).
-                a.mov(
-                    rax,
-                    qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
-                )?;
-                a.mov(r9, qword_ptr(rax))?;
-                a.add(r9, r13)?;
-                block_end(a, rax)?;
-            } else if spec.whole_block {
-                // The block kernel without the mask takes the keys every row sees.
-                block_end(a, r9)?;
-            } else {
-                a.mov(
-                    rax,
-                    qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
-                )?;
-                a.mov(r9, qword_ptr(rax))?;
-                a.add(r9, r13)?;
-            }
-            arguments(a, spec)?;
-            a.call(block_label)?;
-            a.jmp(if spec.kv_task { next_head } else { exit })?;
-        }
-        a.set_label(&mut tail)?;
-        a.nop()?;
-        a.set_label(&mut row_loop)?;
-        a.mov(
-            rax,
-            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, past) as i32),
-        )?;
-        a.mov(r9, qword_ptr(rax))?;
-        // R9 = visible keys: the causal past plus the row itself.
-        a.add(r9, r13)?;
-        a.inc(r9)?;
-        // R10 = byte offset of this KV head: every cache starts at position 0.
-        a.mov(
-            r10,
-            qword_ptr(rbx + std::mem::offset_of!(AttentionCall, kv_stride) as i32),
-        )?;
-        a.imul_2(r10, r15)?;
-        a.shl(r10, 1)?;
-        if spec.window > 0 {
-            // A sliding window: the last `window` keys. r11 = min(n, window); the key and value
-            // pointers move by the keys before the window.
-            a.mov(r11, spec.window as u64)?;
-            a.cmp(r9, r11)?;
-            a.cmovb(r11, r9)?;
-            a.mov(rax, r9)?;
-            a.sub(rax, r11)?;
-            if spec.whole_block {
-                // The keys up to the end of the block, from the row's window start (rax); with
-                // `ahead`, up to `ahead` keys past the row at most (rcx, free until
-                // `arguments`).
-                if spec.ahead > 0 {
-                    a.lea(rcx, ptr(r9 + spec.ahead as i32))?;
-                }
-                block_end(a, r9)?;
-                if spec.ahead > 0 {
-                    a.cmp(r9, rcx)?;
-                    a.cmova(r9, rcx)?;
-                }
-                a.sub(r9, rax)?;
-            } else {
-                a.mov(r9, r11)?;
-            }
-            a.imul_3(rax, rax, (2 * spec.head_dim) as i32)?;
-            a.add(r10, rax)?;
+        let done = if spec.kv_task { next_head } else { exit };
+        if !has_block {
+            emit_rows(a, spec, head_label, done)?;
         } else if spec.segments {
+            // The chunk in parts, one per input: r14 the end of the part while it runs.
+            let mut part = a.create_label();
+            let mut scan = a.create_label();
+            let mut scanned = a.create_label();
+            let mut part_done = a.create_label();
+            a.mov(qword_ptr(rsp + 24), r14)?;
+            a.set_label(&mut part)?;
             a.mov(
                 r11,
                 qword_ptr(rbx + std::mem::offset_of!(AttentionCall, segments) as i32),
             )?;
-            segment_keys(a, spec)?;
-        } else if spec.whole_block {
-            block_end(a, r9)?;
+            a.mov(eax, dword_ptr(r11 + r13 * 8))?;
+            a.mov(rcx, r13)?;
+            a.set_label(&mut scan)?;
+            a.inc(rcx)?;
+            a.cmp(rcx, qword_ptr(rsp + 24))?;
+            a.jae(scanned)?;
+            a.cmp(eax, dword_ptr(r11 + rcx * 8))?;
+            a.je(scan)?;
+            a.set_label(&mut scanned)?;
+            a.mov(r14, rcx)?;
+            a.sub(rcx, r13)?;
+            a.mov(qword_ptr(rsp + 16), rcx)?;
+            emit_tile(a, spec, &blocks, &labels, tail_min, head_label, part_done)?;
+            a.set_label(&mut part_done)?;
+            a.mov(r13, r14)?;
+            a.mov(r14, qword_ptr(rsp + 24))?;
+            a.cmp(r13, r14)?;
+            a.jb(part)?;
+            a.jmp(done)?;
+        } else {
+            a.mov(rax, r14)?;
+            a.sub(rax, r13)?;
+            a.mov(qword_ptr(rsp + 16), rax)?;
+            emit_tile(a, spec, &blocks, &labels, tail_min, head_label, done)?;
         }
-        arguments(a, spec)?;
-        a.call(head_label)?;
-        a.inc(r13)?;
-        a.cmp(r13, r14)?;
-        a.jb(row_loop)?;
         if spec.kv_task {
             a.set_label(&mut next_head)?;
             a.inc(r12)?;
@@ -323,7 +452,7 @@ fn emit_selector(
             a.jb(head_loop)?;
         }
         a.set_label(&mut exit)?;
-        a.add(rsp, 24)?;
+        a.add(rsp, 40)?;
         for reg in [r15, r14, r13, r12, rbp, rbx] {
             a.pop(reg)?;
         }
@@ -332,9 +461,11 @@ fn emit_selector(
     emit(&mut a).map_err(err)?;
     a.set_label(&mut head_label).map_err(err)?;
     a.db(&head.bytes).map_err(err)?;
-    if let Some(blob) = block {
-        a.set_label(&mut block_label).map_err(err)?;
-        a.db(&blob).map_err(err)?;
+    for (blob, label) in blocks.iter().zip(&mut block_labels) {
+        if let Some(blob) = blob {
+            a.set_label(label).map_err(err)?;
+            a.db(blob).map_err(err)?;
+        }
     }
     unsafe { GeneratedKernel::new(a.assemble(0).map_err(err)?) }
 }

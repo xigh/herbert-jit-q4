@@ -810,6 +810,81 @@ fn dump_plan(spec: SdpaKernelSpec, built: Option<&CompiledSdpa>, why: Option<Dec
     }
 }
 
+/// x86-64: the fewest rows a partial tile (the last of a pass, or the part of a tile in one input
+/// of an encoder block) needs to take the block kernel compiled for its count
+/// ([`prefill_variants`]) instead of the row kernel (`HERBERT_ATTN_TAIL_MIN`; past the tile's rows,
+/// e.g. 99, every partial tile takes the row kernel, as before). A full tile always takes its block
+/// kernel.
+///
+/// Default, measured (`window_attn_tests::tail_tiles_speed`, one participant, sixteen heads of 128
+/// on four KV heads): 1 with AVX-512, where the one-row block is as fast as the decode kernel or
+/// faster (past 300: 16.4 against 16.5 µs, past 1 999: 112.7 against 116.8 µs, a decode step's
+/// attention); 2 with AVX2 alone, where it is slower at a long past (past 1 999: 318 against 294 µs
+/// on a Ryzen 9 9900X, 453 against 419 µs on a Ryzen 7 5700G; past 300: 47.0 against 44.7 on a
+/// Ryzen 9 9900X, but 61.4 against 63.9 on a Ryzen 7 5700G). The tiles of 2 to 7 rows take their
+/// block on both (13 rows at past 1 000: −28 %).
+pub fn tail_min() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let default = if is_supported() { 1 } else { 2 };
+        std::env::var("HERBERT_ATTN_TAIL_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+            .max(1)
+    })
+}
+
+/// x86-64: the block kernels of `prefill`'s spec for `1..=rows` rows, index `r − 1`, the last
+/// `prefill` itself (`None`: that count declines, its tiles take the row kernel). The same spec
+/// with fewer rows has the bits of the decode kernel row by row, as the full block has: only the
+/// registers its rows hold change, not a sum. A count whose default pairing does not fit retries
+/// without it (no sum changes either, `SdpaPrefillSpec::qk_pair`). Compiled once per spec
+/// (the cache of [`get_or_compile_prefill`]).
+pub fn prefill_variants(prefill: &CompiledSdpaPrefill) -> Vec<Option<Arc<CompiledSdpaPrefill>>> {
+    let spec = prefill.spec();
+    (1..=spec.rows)
+        .map(|r| {
+            if r == spec.rows {
+                return get_or_compile_prefill(spec).ok().flatten();
+            }
+            let fewer = SdpaPrefillSpec { rows: r, ..spec };
+            match get_or_compile_prefill(fewer) {
+                Ok(Some(p)) => Some(p),
+                _ if fewer.qk_pair > 1 => get_or_compile_prefill(SdpaPrefillSpec {
+                    qk_pair: 1,
+                    ..fewer
+                })
+                .ok()
+                .flatten(),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// For the plans (`HERBERT_ATTN_PLAN`, `HERBERT_ENCODER_PLAN`, `HERBERT_VISION_PLAN`): the partial
+/// tiles that take a block kernel on x86-64, those left to the row kernel, and the bytes of the
+/// partial tiles' kernels; empty elsewhere.
+pub fn tail_plan(prefill: &CompiledSdpaPrefill) -> String {
+    if !cfg!(target_arch = "x86_64") {
+        return String::new();
+    }
+    let v = prefill_variants(prefill);
+    let min = tail_min().min(v.len());
+    let (mut block, mut rows, mut bytes) = (Vec::new(), Vec::new(), 0usize);
+    for (i, p) in v.iter().enumerate().take(v.len() - 1) {
+        match p {
+            Some(p) if i + 1 >= min => {
+                block.push(i + 1);
+                bytes += p.code_bytes();
+            }
+            _ => rows.push(i + 1),
+        }
+    }
+    format!(", partial tiles of {block:?} rows on their block kernels ({bytes} bytes), of {rows:?} on the row kernel")
+}
+
 /// A `Debug` form without spaces, for a symbol name.
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()

@@ -681,11 +681,12 @@ pub(crate) fn lower_tower(
         if plan {
             match kernels.block.as_deref() {
                 Some(p) => eprintln!(
-                    "[vision plan] layer {l} head_dim {hd}, {rows} patches: block of {} rows{}, scratch {} f32, {} bytes",
+                    "[vision plan] layer {l} head_dim {hd}, {rows} patches: block of {} rows{}, scratch {} f32, {} bytes{}",
                     p.rows(),
                     if p.spec().full { ", unmasked" } else { "" },
                     p.scratch_len(),
-                    p.code_bytes()
+                    p.code_bytes(),
+                    crate::jit::sdpa::tail_plan(p)
                 ),
                 None => eprintln!("[vision plan] layer {l} head_dim {hd}, {rows} patches: row kernel"),
             }

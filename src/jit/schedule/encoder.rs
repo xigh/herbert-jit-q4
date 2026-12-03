@@ -588,11 +588,12 @@ pub(crate) fn lower_gemma_encoder(
         if plan {
             match block {
                 Some(p) => eprintln!(
-                    "[encoder plan] layer {l} head_dim {hd} {}: block of {} rows, window {}{}",
+                    "[encoder plan] layer {l} head_dim {hd} {}: block of {} rows, window {}{}{}",
                     if sliding { "sliding" } else { "full" },
                     p.rows(),
                     p.spec().window,
-                    if p.spec().full { ", unmasked" } else { "" }
+                    if p.spec().full { ", unmasked" } else { "" },
+                    crate::jit::sdpa::tail_plan(p)
                 ),
                 None => eprintln!(
                     "[encoder plan] layer {l} head_dim {hd} {}: row kernel, window {}",
@@ -1116,14 +1117,8 @@ pub(crate) fn lower_xlmr(
         // program is mounted.
         if std::env::var_os("HERBERT_ENCODER_PLAN").is_some_and(|v| v != "0") {
             match block {
-                Some(p) => eprintln!(
-                    "[encoder plan] xlmr {rows} rows, layer {l} head_dim {hd}: block of {} rows{}",
-                    p.rows(),
-                    if p.spec().full { ", unmasked" } else { "" }
-                ),
-                None => eprintln!(
-                    "[encoder plan] xlmr {rows} rows, layer {l} head_dim {hd}: row kernel"
-                ),
+                Some(p) => eprintln!("[encoder plan] xlmr {rows} rows, layer {l} head_dim {hd}: block of {} rows{}{}", p.rows(), if p.spec().full { ", unmasked" } else { "" }, crate::jit::sdpa::tail_plan(p)),
+                None => eprintln!("[encoder plan] xlmr {rows} rows, layer {l} head_dim {hd}: row kernel"),
             }
         }
         let call = builder.keep(ex::abi::AttentionCall {

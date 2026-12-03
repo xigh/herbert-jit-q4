@@ -12,7 +12,7 @@
 //! `(a, b, c)`. `K` and `N` are immediates of the kernel; every address is a
 //! displacement from the three bases.
 //!
-//! The emitters live under `target/`: `arch/x86/emit.rs` (`vdpbf16ps`,
+//! The emitters live under `arch/`: `arch/x86/emit.rs` (`vdpbf16ps`,
 //! AVX-512), `arch/x86/emit_gemm_avx2.rs`, `arch/aarch64/gemm.rs`
 //! (`bfdot`, NEON). This file holds the specification they share and the
 //! target-independent part of its check; the register budget and the

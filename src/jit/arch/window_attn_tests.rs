@@ -5,8 +5,8 @@
 //!
 //! The prompt runs in passes cut before, on and after the window (the first row whose window drops
 //! a key, `window`, and the rows around it), and in one pass; passes whose length is not a multiple
-//! of the block's rows end on a partial tile (the row kernel's), and every pass after the first has
-//! `past > 0`.
+//! of the block's rows end on a partial tile (on x86-64 the block kernel of its rows), and every
+//! pass after the first has `past > 0`.
 //!
 //! - x86-64, with AVX-512 (the `zmm` block) or without (the AVX2 block, `emit_sdpa_avx2.rs`): the
 //!   block kernel has the bits of the decode kernel; every row, bit for bit, against the row path.
@@ -668,12 +668,12 @@ fn attend_full(
 
 /// The block kernel without the causal mask (`SdpaPrefillSpec::full`) against the row path on the
 /// same traversal: every key (the vision tower's patches, one input of an encoder), several inputs
-/// end to end (`segments`, tiles across two inputs taking the row kernel), and the bidirectional
-/// window of EmbeddingGemma 2's sliding layers (`|q − k| < window`: odd and even windows, one just
-/// under the sequence, one past it). Heads of 128 (four on two KV heads), of 64 (the vision tower's
-/// size) and of 256, 150 rows (the last tile partial: the row kernel). On x86-64, with AVX-512 (the
-/// zmm block) or AVX2 alone (`emit_sdpa_avx2.rs`), the block has the bits of the row path and must
-/// take every case (a refusal fails); on AArch64 its
+/// end to end (`segments`, tiles across two inputs in parts, each on the block kernel of its rows
+/// on x86-64), and the bidirectional window of EmbeddingGemma 2's sliding layers (`|q − k| <
+/// window`: odd and even windows, one just under the sequence, one past it). Heads of 128 (four on
+/// two KV heads), of 64 (the vision tower's size) and of 256, 150 rows (the last tile partial). On
+/// x86-64, with AVX-512 (the zmm block) or AVX2 alone (`emit_sdpa_avx2.rs`), the block has the bits
+/// of the row path and must take every case (a refusal fails); on AArch64 its
 /// bits are not the row path's (two GEMMs, `P` in bf16): the largest gap, in steps of bf16, is
 /// printed and bounded.
 #[test]
@@ -832,4 +832,428 @@ fn full_block_attention_matches_rows() {
         }
     }
     eprintln!("full block attention: {checked} rows checked");
+}
+
+/// The rows `0..T` of `g` in the passes `cuts` (`whole`: without the causal mask, every key or each
+/// row's input, `segments`), by the selector whose head kernel only returns
+/// (`tile_selector_blocks_only`): a row the block kernels do not serve keeps the output sentinel
+/// 0xffff.
+#[cfg(target_arch = "x86_64")]
+#[allow(non_snake_case, clippy::too_many_arguments)]
+fn attend_blocks_only(
+    g: G,
+    c: &Cache,
+    q: &[u16],
+    cuts: &[usize],
+    window: usize,
+    whole: bool,
+    segments: Option<&[u32]>,
+    prefill: &crate::jit::sdpa::CompiledSdpaPrefill,
+) -> Vec<u16> {
+    let G {
+        heads: HEADS,
+        gqa: GQA,
+        t: T,
+        cap: CAP,
+        hd: HD,
+        scale,
+    } = g;
+    let spec = AttentionSpec {
+        heads: HEADS,
+        gqa: GQA,
+        head_dim: HD,
+        q_row: HEADS * HD,
+        q_head: HD,
+        out_row: HEADS * HD,
+        grouped: false,
+        kv_task: false,
+        window,
+        whole_block: whole,
+        ahead: if whole { window.saturating_sub(1) } else { 0 },
+        segments: segments.is_some(),
+    };
+    let kernel =
+        crate::jit::arch::x86::execution::attention::tile_selector_blocks_only(prefill, spec)
+            .unwrap();
+    let page = exec(&kernel.bytes);
+    let run: Selector = unsafe { std::mem::transmute(page.as_ptr()) };
+    const SENTINEL: usize = 256;
+    let claimed = prefill.scratch_len();
+    let mut scores = vec![0f32; claimed + SENTINEL];
+    scores[claimed..].fill(f32::from_bits(0x7fc0_beef));
+    let mut out = vec![0xffffu16; T * HEADS * HD];
+    let chunk = prefill.rows();
+    for w in cuts
+        .iter()
+        .copied()
+        .chain([T])
+        .collect::<Vec<_>>()
+        .windows(2)
+    {
+        let (past, rows) = (w[0], w[1] - w[0]);
+        let call = AttentionCall {
+            q: q[past * HEADS * HD..].as_ptr(),
+            keys: c.keys.as_ptr(),
+            values: c.values.as_ptr(),
+            output: out[past * HEADS * HD..].as_mut_ptr(),
+            rows: &rows,
+            past: &past,
+            kv_stride: CAP * HD,
+            scale,
+            sink: 0.0,
+            keys_r16: std::ptr::null(),
+            values_r16: std::ptr::null(),
+            segments: segments.map_or(std::ptr::null(), <[u32]>::as_ptr),
+        };
+        for t in 0..rows.div_ceil(chunk) * HEADS {
+            unsafe { run(&call, t, scores.as_mut_ptr()) };
+        }
+    }
+    assert!(
+        scores[claimed..].iter().all(|x| x.to_bits() == 0x7fc0_beef),
+        "the block kernels wrote past their scratch ({claimed} f32)"
+    );
+    out
+}
+
+/// Every tile of a pass on a block kernel, on x86-64 (AVX-512, or AVX2 alone under
+/// `HERBERT_NO_AVX512=1`): the last, partial tile of a pass (passes of 1, 15, 16, 17, 31, 33 rows;
+/// tiles of 8) and, in an encoder block, the parts of a tile across inputs, each on the block
+/// kernel compiled for its rows. The selector's head kernel only returns
+/// (`tile_selector_blocks_only`): every output must be written, and be the row path's bit for bit;
+/// the usual selector too. Causal, with and without the sliding window, in one pass and in passes
+/// with `past > 0`; without the mask, every key, inputs end to end (none on a multiple of the
+/// tile), and the bidirectional window. Heads of 64 (the vision tower, bge-m3), 128 (four on two KV
+/// heads), 256 (Gemma 4 sliding layers, EmbeddingGemma 2) and 512 (Gemma 4 full
+/// layers, EmbeddingGemma 2 full layers).
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[allow(non_snake_case)]
+fn tail_tiles_take_the_block() {
+    if !crate::jit::gemm::is_supported() && !crate::jit::emit_sdpa_avx2::is_supported() {
+        eprintln!("tail tiles: no x86 block kernel on this machine");
+        return;
+    }
+    let isa = if crate::jit::gemm::is_supported() {
+        "AVX-512"
+    } else {
+        "AVX2"
+    };
+    let rows = crate::jit::emit_sdpa::SDPA_PREFILL_MAX_ROWS;
+    let mut checked = 0usize;
+    for (heads, gqa, hd, scale) in [
+        (4usize, 2usize, 128usize, 0.088_388_35f32),
+        (4, 1, 64, 0.125),
+        (2, 1, 256, 0.0625),
+        (2, 2, 512, 0.044_194_17),
+    ] {
+        for T in [1usize, 15, 16, 17, 31, 33] {
+            let g = G {
+                heads,
+                gqa,
+                t: T,
+                cap: 48,
+                hd,
+                scale,
+            };
+            let row = heads * hd;
+            let shape = SdpaShape {
+                head_dim: hd,
+                sink: false,
+            };
+            let mut seed = 0x7a11_u64 + (T * hd) as u64;
+            let c = cache(g, &mut seed);
+            let q: Vec<u16> = (0..T * row).map(|_| bf16(rng(&mut seed) * 2.0)).collect();
+            let causal = crate::jit::sdpa::prefill_kernel(shape, rows, row, row, g.cap)
+                .unwrap()
+                .expect("the causal block kernel");
+            let qk = crate::jit::sdpa::head_kernel(shape)
+                .unwrap()
+                .unwrap()
+                .spec()
+                .qk_group;
+            let check = |name: &str, got: Vec<u16>, want: &[u16]| {
+                for r in 0..T {
+                    assert_eq!(
+                        &got[r * row..][..row],
+                        &want[r * row..][..row],
+                        "{isa} head_dim {hd}, {T} rows, {name}: row {r} is not the row path's"
+                    );
+                }
+            };
+            // Causal, with and without the window; one pass, then passes of 3, 9 and the rest (past
+            // > 0).
+            let cut_sets: Vec<Vec<usize>> = if T > 12 {
+                vec![vec![0], vec![0, 3, 12]]
+            } else {
+                vec![vec![0]]
+            };
+            for window in [0usize, 5, 12] {
+                let kernel = if window == 0 {
+                    causal.clone()
+                } else {
+                    crate::jit::sdpa::get_or_compile_prefill(
+                        crate::jit::emit_sdpa::SdpaPrefillSpec {
+                            window,
+                            ..causal.spec()
+                        },
+                    )
+                    .unwrap()
+                    .expect("the windowed block kernel")
+                };
+                let rowwise = attend(g, &c, &q, &[0], window, None);
+                for cuts in &cut_sets {
+                    check(
+                        &format!("causal, window {window}, cuts {cuts:?}"),
+                        attend_blocks_only(g, &c, &q, cuts, window, false, None, &kernel),
+                        &rowwise,
+                    );
+                    check(
+                        &format!("causal, window {window}, cuts {cuts:?}, selector"),
+                        attend(g, &c, &q, cuts, window, Some(&kernel)),
+                        &rowwise,
+                    );
+                    checked += T;
+                }
+            }
+            // Without the mask: every key, inputs end to end (lengths 1, 6, 10, 3, 9, 7, then the
+            // rest: none a multiple of the tile), the bidirectional window.
+            let mut segments = Vec::new();
+            let mut first = 0usize;
+            for len in [1usize, 6, 10, 3, 9, 7, usize::MAX] {
+                let end = first.saturating_add(len).min(T);
+                for _ in first..end {
+                    segments.extend([first as u32, end as u32]);
+                }
+                first = end;
+                if first == T {
+                    break;
+                }
+            }
+            for (name, seg, window) in [
+                ("every key", None, 0usize),
+                ("inputs end to end", Some(&segments[..]), 0),
+                ("|q - k| < 5", None, 5),
+                ("|q - k| < 12", None, 12),
+            ] {
+                let kernel =
+                    crate::jit::sdpa::prefill_kernel_full(shape, rows, row, row, g.cap, qk, window)
+                        .unwrap()
+                        .expect("the unmasked block kernel");
+                let rowwise = attend_full(g, &c, &q, seg, window, None);
+                check(
+                    &format!("unmasked, {name}"),
+                    attend_blocks_only(g, &c, &q, &[0], window, true, seg, &kernel),
+                    &rowwise,
+                );
+                check(
+                    &format!("unmasked, {name}, selector"),
+                    attend_full(g, &c, &q, seg, window, Some(&kernel)),
+                    &rowwise,
+                );
+                checked += T;
+            }
+        }
+    }
+    eprintln!("tail tiles ({isa}): {checked} rows, every tile on a block kernel, bit for bit against the row path");
+}
+
+/// The time of the partial tiles, one participant, x86-64 (AVX-512, or AVX2 under
+/// `HERBERT_NO_AVX512=1`): the selector whose partial tiles take the row kernel (`tail_min` 99,
+/// before) against the one whose every tile takes a block kernel (`tail_min` 1), and the one-row
+/// tiles left to the row kernel (`tail_min` 2), three rounds interleaved. Cases: the decode (passes
+/// of one row at past 1 999 and 300, ×512), causal passes of 13 rows (one tile and a tail of 5) at
+/// past 1 000 (×64), sliding window 512 likewise, and the unmasked attention of an encoder block of
+/// 978 rows (every key, a tail of
+/// 2) and of 8 inputs of 122 to 123 rows end to end (`segments`, most tiles across two). Sixteen
+///    heads of 128 on four KV
+/// heads, cache of 2 048. `cargo test --release --lib tail_tiles_speed -- --ignored --nocapture`.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore]
+#[allow(non_snake_case)]
+fn tail_tiles_speed() {
+    if !crate::jit::gemm::is_supported() && !crate::jit::emit_sdpa_avx2::is_supported() {
+        eprintln!("tail tiles speed: no x86 block kernel on this machine");
+        return;
+    }
+    let isa = if crate::jit::gemm::is_supported() {
+        "AVX-512"
+    } else {
+        "AVX2"
+    };
+    let g = G {
+        heads: 16,
+        gqa: 4,
+        t: 2048,
+        cap: 2048,
+        hd: 128,
+        scale: 0.088_388_35,
+    };
+    let G {
+        heads: HEADS,
+        gqa: GQA,
+        cap: CAP,
+        hd: HD,
+        scale,
+        ..
+    } = g;
+    let row = HEADS * HD;
+    let shape = SdpaShape {
+        head_dim: HD,
+        sink: false,
+    };
+    let rows = crate::jit::emit_sdpa::SDPA_PREFILL_MAX_ROWS;
+    let mut seed = 0x5bee_d_u64;
+    let c = cache(g, &mut seed);
+    let q: Vec<u16> = (0..g.t * row).map(|_| bf16(rng(&mut seed) * 2.0)).collect();
+    let sdpa = crate::jit::sdpa::head_kernel(shape).unwrap().unwrap();
+    let qk = sdpa.spec().qk_group;
+    let causal = crate::jit::sdpa::prefill_kernel(shape, rows, row, row, CAP)
+        .unwrap()
+        .unwrap();
+    let windowed =
+        crate::jit::sdpa::get_or_compile_prefill(crate::jit::emit_sdpa::SdpaPrefillSpec {
+            window: 512,
+            ..causal.spec()
+        })
+        .unwrap()
+        .unwrap();
+    let full = crate::jit::sdpa::prefill_kernel_full(shape, rows, row, row, CAP, qk, 0)
+        .unwrap()
+        .unwrap();
+    let mut segments = Vec::new();
+    for i in 0..8u32 {
+        let (first, end) = (i * 978 / 8, (i + 1) * 978 / 8);
+        for _ in first..end {
+            segments.extend([first, end]);
+        }
+    }
+    // (name, block kernel, window, whole, segments, past, rows per pass, passes)
+    type Case<'a> = (
+        &'a str,
+        &'a crate::jit::sdpa::CompiledSdpaPrefill,
+        usize,
+        bool,
+        Option<&'a [u32]>,
+        usize,
+        usize,
+        usize,
+    );
+    let cases: [Case; 6] = [
+        ("decode, past 1999", &causal, 0, false, None, 1999, 1, 512),
+        ("decode, past 300", &causal, 0, false, None, 300, 1, 512),
+        (
+            "causal, 13 rows at 1000",
+            &causal,
+            0,
+            false,
+            None,
+            1000,
+            13,
+            64,
+        ),
+        (
+            "window 512, 13 rows at 1000",
+            &windowed,
+            512,
+            false,
+            None,
+            1000,
+            13,
+            64,
+        ),
+        ("unmasked, 978 rows", &full, 0, true, None, 0, 978, 1),
+        (
+            "unmasked, 8 inputs of 978 rows",
+            &full,
+            0,
+            true,
+            Some(&segments[..]),
+            0,
+            978,
+            1,
+        ),
+    ];
+    let mut scores = vec![
+        0f32;
+        causal
+            .scratch_len()
+            .max(windowed.scratch_len())
+            .max(full.scratch_len())
+            + 64
+    ];
+    let mut out = vec![0u16; g.t * row];
+    for (name, prefill, window, whole, seg, past, n, passes) in cases {
+        let spec = AttentionSpec {
+            heads: HEADS,
+            gqa: GQA,
+            head_dim: HD,
+            q_row: row,
+            q_head: HD,
+            out_row: row,
+            grouped: false,
+            kv_task: false,
+            window,
+            whole_block: whole,
+            ahead: 0,
+            segments: seg.is_some(),
+        };
+        let arms: Vec<(usize, memmap2::Mmap)> = [99usize, 1, 2]
+            .iter()
+            .map(|&m| {
+                (
+                    m,
+                    exec(
+                        &crate::jit::arch::x86::execution::attention::tile_selector_with(
+                            &sdpa,
+                            Some(prefill),
+                            spec,
+                            m,
+                        )
+                        .unwrap()
+                        .bytes,
+                    ),
+                )
+            })
+            .collect();
+        let call = AttentionCall {
+            q: q[past * row..].as_ptr(),
+            keys: c.keys.as_ptr(),
+            values: c.values.as_ptr(),
+            output: out[past * row..].as_mut_ptr(),
+            rows: &n,
+            past: &past,
+            kv_stride: CAP * HD,
+            scale,
+            sink: 0.0,
+            keys_r16: std::ptr::null(),
+            values_r16: std::ptr::null(),
+            segments: seg.map_or(std::ptr::null(), <[u32]>::as_ptr),
+        };
+        let tasks = n.div_ceil(rows) * HEADS;
+        let mut outs: Vec<Vec<u16>> = Vec::new();
+        for round in 1..=3 {
+            let mut line = format!("{isa} {name}, round {round}:");
+            for (m, page) in &arms {
+                let run: Selector = unsafe { std::mem::transmute(page.as_ptr()) };
+                let t0 = std::time::Instant::now();
+                for _ in 0..passes {
+                    for t in 0..tasks {
+                        unsafe { run(&call, t, scores.as_mut_ptr()) };
+                    }
+                }
+                let dt = t0.elapsed().as_secs_f64() * 1e6 / passes as f64;
+                line += &format!(" tail_min {m} {dt:.1} µs/pass;");
+                if round == 1 {
+                    outs.push(out[past * row..(past + n) * row].to_vec());
+                }
+            }
+            eprintln!("{line}");
+        }
+        assert!(
+            outs.windows(2).all(|w| w[0] == w[1]),
+            "{name}: the arms differ"
+        );
+    }
 }

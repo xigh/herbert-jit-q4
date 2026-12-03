@@ -9,12 +9,17 @@
 //! up). While it loads, `/health` answers 503 (`"status": "loading"`) and `/props` gives
 //! `model_state` and `loading` (stage, progress from 0 to 1, seconds), from
 //! `herbert_chat::progress`, which the engine's load moves.
+//!
+//! `--api-key-file F`: to face a network, every route but `/health` asks `Authorization: Bearer
+//! KEY` (llama-server's 401 otherwise), and `/models/load` and `/models/unload` are closed (403): a
+//! key holder may use the model, not swap it.
 
 use crate::backend::Backend;
 use crate::prefix::{fnv64, PrefixCache};
 use crate::worker::{error_body, Job, Out, Worker, WorkerOptions};
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -53,10 +58,12 @@ pub struct ServeOptions {
     pub side_slot: usize,
     /// `--presence-penalty P`: the presence penalty of a request that sends none (default 0).
     pub presence_penalty: f32,
+    /// `--api-key-file F`: the key, F's first line (F readable by its owner only). Never printed.
+    pub api_key: Option<String>,
 }
 
 /// The usage of the options of [`ServeOptions`], for an engine's usage line.
-pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--presence-penalty P]";
+pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--presence-penalty P] [--api-key-file F]";
 
 /// A model on the device, ready to serve: its worker (run on the thread that loaded it), its
 /// template, tokenizer and `/props`.
@@ -275,6 +282,7 @@ fn start<L: Loader>(
         keep_warm: None,
         side_slot: 0,
         presence_penalty: 0.0,
+        api_key: None,
     };
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -298,6 +306,7 @@ fn start<L: Loader>(
             "--presence-penalty" => {
                 o.presence_penalty = value()?.parse().map_err(|e| format!("{flag}: {e}"))?
             }
+            "--api-key-file" => o.api_key = Some(read_key(&value()?)?),
             other => {
                 if !engine_flag(other, &mut value)? {
                     return Err(format!("unknown option {other}"));
@@ -339,7 +348,12 @@ fn start<L: Loader>(
         .route("/rerank", post(rerank))
         // A request carries its images as base64 (`image.rs`): axum's 2 MiB would refuse a photo.
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        // Outermost: a refused request reads no body and reaches no route.
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
+    if app.o.api_key.is_some() {
+        eprintln!("[serve] API key required on every route but /health; /models/load and /models/unload closed");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -510,7 +524,66 @@ fn loading(dir: &Path) -> Value {
 }
 
 /// `ok` once the model answers; 503 before, as llama-server while it loads, with how far the load
-/// is.
+/// is. `--api-key-file`'s key: the first line of the file, which only its owner may read (the key
+/// is never printed).
+fn read_key(path: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("--api-key-file {path}: {e}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "--api-key-file {path}: mode {:o}, readable by others: chmod 600 {path}",
+                mode & 0o777
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--api-key-file {path}: {e}"))?;
+    let key = text.lines().next().unwrap_or("").trim().to_string();
+    if key.len() < 16 {
+        return Err(format!(
+            "--api-key-file {path}: a key of at least 16 characters on the first line"
+        ));
+    }
+    Ok(key)
+}
+
+/// The same answer for no key and a wrong one, compared in a time that does not depend on where
+/// they differ.
+fn same_key(given: &[u8], key: &[u8]) -> bool {
+    given.len() == key.len() && given.iter().zip(key).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// With `--api-key-file`: `/health` open, `/models/load` and `/models/unload` closed, the rest
+/// behind the key.
+async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let Some(key) = &app.o.api_key else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    if path == "/health" {
+        return next.run(req).await;
+    }
+    if path == "/models/load" || path == "/models/unload" {
+        let body = json!({"error": {"code": 403, "message": "loading and unloading are closed on this server", "type": "permission_error"}});
+        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+    }
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !same_key(given.as_bytes(), key.as_bytes()) {
+        let body = json!({"error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}});
+        return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+    }
+    next.run(req).await
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     let body = match &*app.model.lock().unwrap() {
         Model::Ready(_) => return Json(json!({ "status": "ok" })).into_response(),
@@ -739,4 +812,41 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
     r.headers_mut()
         .insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
     r
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{read_key, same_key};
+
+    #[test]
+    fn same_key_only_for_the_same_bytes() {
+        assert!(same_key(b"0123456789abcdef", b"0123456789abcdef"));
+        assert!(!same_key(b"0123456789abcdeX", b"0123456789abcdef"));
+        assert!(!same_key(b"0123456789abcde", b"0123456789abcdef"));
+        assert!(!same_key(b"", b"0123456789abcdef"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_key_refuses_a_file_others_read_and_a_short_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("herbert-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("key");
+        std::fs::write(&f, "0123456789abcdef0123\nsecond line\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_key(f.to_str().unwrap())
+            .unwrap_err()
+            .contains("chmod 600"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_key(f.to_str().unwrap()).unwrap(),
+            "0123456789abcdef0123"
+        );
+        std::fs::write(&f, "short\n").unwrap();
+        assert!(read_key(f.to_str().unwrap())
+            .unwrap_err()
+            .contains("16 characters"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

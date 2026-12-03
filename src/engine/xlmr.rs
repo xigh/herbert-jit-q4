@@ -764,11 +764,12 @@ impl XlmrEngine {
 
 /// Where the inputs of a block start, end to end (`HERBERT_ENCODER_ALIGN`, rows): on a multiple of
 /// sixteen rows on AArch64, whose block attention runs tiles of sixteen positions
-/// (`sdpa_block.rs`). A tile across two inputs runs the row kernel, and a tile's keys start on a
-/// multiple of sixteen, so an input's vector would change by a few bf16 steps with its place in the
-/// block; aligned, every row of an input gets the bits it gets alone (the rows before an aligned
-/// start are zeros, in the previous input's segment, and their output is never read). 1 elsewhere
-/// (x86-64: the same bits wherever the input starts).
+/// (`sdpa_block.rs`). There a tile across two inputs runs the row kernel, and a tile's keys start
+/// on a multiple of sixteen, so an input's vector would change by a few bf16 steps with its place
+/// in the block; aligned, every row of an input gets the bits it gets alone (the rows before an
+/// aligned start are zeros, in the previous input's segment, and their output is never read). 1
+/// elsewhere (x86-64: the same bits wherever the input starts; a tile across two inputs runs in
+/// parts, each on the block kernel of its rows).
 pub(crate) fn encoder_align() -> usize {
     static ALIGN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ALIGN.get_or_init(|| {

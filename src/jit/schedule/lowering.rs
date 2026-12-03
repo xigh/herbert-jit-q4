@@ -217,11 +217,12 @@ fn attn_plan(layer: usize, batch: usize, window: usize, prefill: Option<&Compile
     };
     match prefill {
         Some(p) => eprintln!(
-            "[attn-plan] layer {layer} batch {batch} window {window}: block kernel {isa}, rows {}, window {}, scratch {} f32, {} bytes",
+            "[attn-plan] layer {layer} batch {batch} window {window}: block kernel {isa}, rows {}, window {}, scratch {} f32, {} bytes{}",
             p.rows(),
             p.spec().window,
             p.scratch_len(),
-            p.code_bytes()
+            p.code_bytes(),
+            crate::jit::sdpa::tail_plan(p)
         ),
         None => eprintln!("[attn-plan] layer {layer} batch {batch} window {window}: row kernel"),
     }
