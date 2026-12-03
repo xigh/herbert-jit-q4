@@ -10,6 +10,15 @@
 //! `model_state` and `loading` (stage, progress from 0 to 1, seconds), from
 //! `herbert_chat::progress`, which the engine's load moves.
 //!
+//! Several models in one process, on one port (`--model M`, twice or more, for an engine whose
+//! [`Loader::several`] says it can): they load one after the other, in the order given, each on a
+//! thread of its own. A request goes to the model that serves its route (a chat model, an embedding
+//! model, a reranker: [`Roles`], told at the load), the one its `model` names when several serve
+//! it, else the first loaded; `/v1/models` lists them all, `/health` answers `ok` once every one is
+//! loaded, `/models/load` adds one and `/models/unload {"model": NAME}` removes one. With one model
+//! (`MODEL_DIR`, or `--model` once) nothing changes: the routes, the answers, `/models/load`
+//! replacing the model.
+//!
 //! `--api-key-file F`: to face a network, every route but `/health` asks `Authorization: Bearer
 //! KEY` (llama-server's 401 otherwise), and `/models/load` and `/models/unload` are closed (403): a
 //! key holder may use the model, not swap it.
@@ -27,6 +36,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use herbert_chat::{progress, Dialect, Family, Template};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,10 +80,13 @@ pub struct ServeOptions {
     /// circles stopped, `finish_reason` « repetition » (default on,
     /// [`RepetitionGuard::default`]).
     pub repetition: Option<RepetitionGuard>,
+    /// Several models were given on the command line (`--model`, twice or more): they share the
+    /// process, and an engine whose settings are per process gives them all the same.
+    pub several: bool,
 }
 
 /// The usage of the options of [`ServeOptions`], for an engine's usage line.
-pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--image-tokens N] [--presence-penalty P] [--api-key-file F] [--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]]";
+pub const USAGE: &str = "[--model M|NAME=M]... [--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--image-tokens N] [--presence-penalty P] [--api-key-file F] [--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]]";
 
 /// A model on the device, ready to serve: its worker (run on the thread that loaded it), its
 /// template, tokenizer and `/props`.
@@ -83,7 +96,31 @@ pub struct Loaded {
     pub family: Family,
     pub props: Value,
     pub model: String,
+    /// The routes it serves: where a request goes when the server holds several models.
+    pub roles: Roles,
     pub run: Box<dyn FnOnce(std::sync::mpsc::Receiver<Job>)>,
+}
+
+/// The routes a model serves: the chat (and the raw completion), `/v1/embeddings`, `/v1/rerank`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Roles {
+    pub chat: bool,
+    pub embeddings: bool,
+    pub rerank: bool,
+}
+
+impl Roles {
+    fn names(&self) -> Vec<&'static str> {
+        [
+            (self.chat, "chat"),
+            (self.embeddings, "embeddings"),
+            (self.rerank, "rerank"),
+        ]
+        .into_iter()
+        .filter(|r| r.0)
+        .map(|r| r.1)
+        .collect()
+    }
 }
 
 /// The bytes of a request body at most: a few images of [`crate::image::MAX_BYTES`] in base64.
@@ -95,6 +132,11 @@ pub trait Loader: Send + Sync + 'static {
     fn build_info(&self) -> String;
     /// Loads the checkpoint of `dir` with [`loaded`]; `alias` names the model when given.
     fn load(&self, dir: &Path, alias: Option<String>, o: &ServeOptions) -> Result<Loaded, String>;
+    /// Whether the engine holds several models in one process (`--model`, twice or more;
+    /// `/models/load` with `add`). `false` by default: one model, replaced by the next.
+    fn several(&self) -> bool {
+        false
+    }
 }
 
 /// The template of a model that has none: rendering it is an error, which a chat request gets as a
@@ -164,6 +206,7 @@ pub fn loaded<B: Backend>(
     let tokenizer = Arc::new(tokenizer);
     let dialect = Dialect::new(family, &tokenizer, &engine.eos()).map_err(|e| e.to_string())?;
     let n_ctx = engine.capacity();
+    let (embeds, reranks) = (engine.embedding_dim().is_some(), engine.reranks());
     let wants = |given: bool, what: &str, can: bool| {
         if given && !can {
             eprintln!("[serve] {what}: not with this engine and this model, ignored");
@@ -276,12 +319,21 @@ pub fn loaded<B: Backend>(
         crate::qwen3::Head::Lm => {}
     }
     worker.colbert = crate::colbert::ColBert::from_dir(dir, &tokenizer)?;
+    // An embedding model or a reranker that ships a chat template (EmbeddingGemma 2,
+    // Qwen3-Reranker) is no chat model.
+    let rerank = reranks || worker.reranker.is_some() || worker.colbert.is_some();
+    let roles = Roles {
+        chat: chat && !embeds && !rerank,
+        embeddings: embeds,
+        rerank,
+    };
     Ok(Loaded {
         template,
         tokenizer,
         family,
         props,
         model,
+        roles,
         run: Box::new(move |rx| worker.run(rx)),
     })
 }
@@ -321,7 +373,14 @@ fn start<L: Loader>(
 ) -> Result<(), String> {
     let mut it = args.iter().peekable();
     // The model is optional: without it the server starts empty and waits for `POST /models/load`.
-    let model_dir = it.next_if(|a| !a.starts_with("--")).map(PathBuf::from);
+    let mut specs: Vec<Spec> = it
+        .next_if(|a| !a.starts_with("--"))
+        .map(|a| Spec {
+            dir: PathBuf::from(a),
+            alias: None,
+        })
+        .into_iter()
+        .collect();
     let mut o = ServeOptions {
         host: "127.0.0.1".into(),
         port: 8000,
@@ -336,12 +395,16 @@ fn start<L: Loader>(
         presence_penalty: 0.0,
         api_key: None,
         repetition: Some(RepetitionGuard::default()),
+        several: false,
     };
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         let num =
             |v: String| -> Result<u64, String> { v.parse().map_err(|e| format!("{flag}: {e}")) };
         match flag.as_str() {
+            // One more model (`MODEL_DIR` is the first): a directory, or `NAME=DIR` to name it in
+            // the API.
+            "--model" => specs.push(Spec::parse(&value()?)),
             "--host" => o.host = value()?,
             "--port" => {
                 o.port = u16::try_from(num(value()?)?).map_err(|_| format!("{flag}: 0 to 65535"))?
@@ -378,11 +441,24 @@ fn start<L: Loader>(
     if let Some(d) = &o.log_dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // `--alias` names the first model, as it names the only one.
+    if let Some(first) = specs.first_mut().filter(|s| s.alias.is_none()) {
+        first.alias = o.alias.clone();
+    }
+    o.several = specs.len() > 1;
     let loader = make(&o)?;
+    if o.several && !loader.several() {
+        return Err(format!(
+            "{} models: this engine serves one model per process",
+            specs.len()
+        ));
+    }
     let app = Arc::new(App {
         next: AtomicU64::new(1),
-        model: Mutex::new(Model::Empty),
-        thread: Mutex::new(None),
+        models: Mutex::new(Models {
+            queue: specs.into(),
+            ..Models::default()
+        }),
         loader: Box::new(loader),
         o,
     });
@@ -426,10 +502,8 @@ fn start<L: Loader>(
             .await
             .map_err(|e| format!("bind {host}:{port}: {e}"))?;
         eprintln!("[serve] listening on http://{host}:{port}");
-        if let Some(dir) = model_dir {
-            let alias = app.o.alias.clone();
-            start_load(&app, dir, alias)?;
-        }
+        // The models of the command line, one after the other in their order.
+        start_queued(&app);
         axum::serve(listener, router)
             .await
             .map_err(|e| e.to_string())
@@ -444,75 +518,374 @@ struct Ready {
     family: Family,
     props: Value,
     model: String,
+    roles: Roles,
 }
 
-enum Model {
-    Empty,
-    Loading { dir: PathBuf },
+/// A model to load: its directory and the name the API gives it (`None`: the directory's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Spec {
+    dir: PathBuf,
+    alias: Option<String>,
+}
+
+impl Spec {
+    /// `--model`'s value: a directory, or `NAME=DIR` (a path that exists is a directory, whatever
+    /// it holds).
+    fn parse(s: &str) -> Spec {
+        match s.split_once('=') {
+            Some((name, dir)) if !name.is_empty() && !dir.is_empty() && !Path::new(s).exists() => {
+                Spec {
+                    dir: PathBuf::from(dir),
+                    alias: Some(name.to_string()),
+                }
+            }
+            _ => Spec {
+                dir: PathBuf::from(s),
+                alias: None,
+            },
+        }
+    }
+}
+
+enum Phase {
+    Loading,
     Ready(Arc<Ready>),
-    Failed { dir: PathBuf, error: String },
+    Failed(String),
+}
+
+/// A model of the server, from the start of its load to its unload.
+struct Slot {
+    /// What tells it apart from the others for its engine thread.
+    key: u64,
+    dir: PathBuf,
+    alias: Option<String>,
+    state: Phase,
+    /// The engine's thread: joined on unload, once the device memory is given back.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Slot {
+    /// The name the API gives it: the loaded model's, and before that the alias or the directory's
+    /// name.
+    fn name(&self) -> String {
+        match &self.state {
+            Phase::Ready(r) => r.model.clone(),
+            _ => self.alias.clone().unwrap_or_else(|| {
+                self.dir.file_name().map_or_else(
+                    || self.dir.display().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                )
+            }),
+        }
+    }
+
+    /// Whether `/models/unload`'s `model` names it: its name or its directory.
+    fn is(&self, wanted: &str) -> bool {
+        self.name() == wanted || self.dir == Path::new(wanted)
+    }
+}
+
+/// The route of a request, for the choice of its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Chat,
+    Embeddings,
+    Rerank,
+    /// `/tokenize`, `/apply-template`: any model, the chat model unless the request names another.
+    Any,
+}
+
+impl Role {
+    fn of(self, r: &Roles) -> bool {
+        match self {
+            Role::Chat => r.chat,
+            Role::Embeddings => r.embeddings,
+            Role::Rerank => r.rerank,
+            Role::Any => true,
+        }
+    }
+
+    fn route(self) -> &'static str {
+        match self {
+            Role::Chat => "/v1/chat/completions",
+            Role::Embeddings => "/v1/embeddings",
+            Role::Rerank => "/v1/rerank",
+            Role::Any => "this route",
+        }
+    }
+}
+
+/// The models of the server in the order of their loads, and those of the command line that wait
+/// for theirs.
+#[derive(Default)]
+struct Models {
+    slots: Vec<Slot>,
+    queue: VecDeque<Spec>,
+    keys: u64,
+}
+
+impl Models {
+    /// More than one model, loaded or to load: the requests are routed, the answers of `/health`
+    /// and `/props` list them.
+    fn several(&self) -> bool {
+        self.slots.len() + self.queue.len() > 1
+    }
+
+    /// The directory of the load in progress (one at a time), or of the next one between two loads.
+    fn loading(&self) -> Option<&Path> {
+        self.slots
+            .iter()
+            .find(|s| matches!(s.state, Phase::Loading))
+            .map(|s| s.dir.as_path())
+            .or_else(|| self.queue.front().map(|q| q.dir.as_path()))
+    }
+
+    fn failed(&self) -> Option<(&Path, &str)> {
+        self.slots.iter().find_map(|s| match &s.state {
+            Phase::Failed(e) => Some((s.dir.as_path(), e.as_str())),
+            _ => None,
+        })
+    }
+
+    fn ready(&self) -> impl Iterator<Item = &Arc<Ready>> {
+        self.slots.iter().filter_map(|s| match &s.state {
+            Phase::Ready(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    /// The model of a request on `role`'s route that names `wanted` (its `model`, if any). One
+    /// model: that one, whatever the route (it answers what it does not serve itself). Several:
+    /// the one named when it serves the route, else the first loaded that serves it (a client
+    /// may send any name); `None` when none does.
+    fn pick(&self, role: Role, wanted: Option<&str>) -> Option<Arc<Ready>> {
+        if !self.several() {
+            return self.ready().next().cloned();
+        }
+        let named = wanted.and_then(|w| self.ready().find(|r| r.model == w && role.of(&r.roles)));
+        // `Role::Any` without a name: the chat model before the others.
+        let first = || {
+            self.ready()
+                .find(|r| role.of(&r.roles) && (role != Role::Any || r.roles.chat))
+                .or_else(|| self.ready().find(|r| role.of(&r.roles)))
+        };
+        named.or_else(first).cloned()
+    }
+
+    /// One line per model, for `/health` and `/props` when there are several.
+    fn summary(&self) -> Value {
+        let slots = self.slots.iter().map(|s| match &s.state {
+            Phase::Loading => json!({ "id": s.name(), "state": "loading" }),
+            Phase::Ready(r) => json!({ "id": r.model, "state": "ready", "roles": r.roles.names() }),
+            Phase::Failed(e) => json!({ "id": s.name(), "state": "error", "error": e }),
+        });
+        let queued = self.queue.iter().map(|q| json!({ "id": q.alias.clone().unwrap_or_else(|| q.dir.display().to_string()), "state": "queued" }));
+        Value::Array(slots.chain(queued).collect())
+    }
+
+    /// `/health`: `None` once every model answers; before, the body of the 503. A load in progress
+    /// comes first, then a load that failed.
+    fn health(&self) -> Option<Value> {
+        let mut body = match (self.loading(), self.failed()) {
+            (Some(dir), _) => json!({ "status": "loading", "loading": loading(dir) }),
+            (None, Some((dir, error))) => {
+                json!({ "status": "error", "model": dir.display().to_string(), "error": error })
+            }
+            (None, None) if self.slots.is_empty() => json!({ "status": "no_model" }),
+            (None, None) => return None,
+        };
+        if self.several() {
+            body["models"] = self.summary();
+        }
+        Some(body)
+    }
+
+    /// `/props`: llama-server's of the model once it is ready (several: of the chat model, or of
+    /// the first, once none loads); before, `model_state` (`empty`, `loading`, `error`) and,
+    /// while it loads, `loading`.
+    fn props(&self, build_info: String) -> Value {
+        let mut body = match (self.loading(), self.pick(Role::Any, None), self.failed()) {
+            (Some(dir), _, _) => {
+                json!({ "build_info": build_info, "model_state": "loading", "loading": loading(dir) })
+            }
+            (None, Some(l), _) => l.props.clone(),
+            (None, None, Some((dir, error))) => {
+                json!({ "build_info": build_info, "model_state": "error", "model_path": dir.display().to_string(), "error": error })
+            }
+            (None, None, None) => json!({ "build_info": build_info, "model_state": "empty" }),
+        };
+        if self.several() {
+            body["models"] = self.summary();
+        }
+        body
+    }
+
+    /// Why a request cannot run: no model, a model loading, a load that failed.
+    fn not_ready(&self) -> String {
+        match (self.loading(), self.failed()) {
+            (Some(_), _) => "Loading model".to_string(),
+            (None, Some((_, error))) => format!("the model failed to load: {error}"),
+            (None, None) => "no model loaded".to_string(),
+        }
+    }
+
+    /// A slot for `spec`, its load to start.
+    fn push(&mut self, spec: &Spec) -> u64 {
+        self.keys += 1;
+        self.slots.push(Slot {
+            key: self.keys,
+            dir: spec.dir.clone(),
+            alias: spec.alias.clone(),
+            state: Phase::Loading,
+            thread: None,
+        });
+        self.keys
+    }
+
+    /// The slots `which` says, taken out to be unloaded.
+    fn take(&mut self, which: impl Fn(&Slot) -> bool) -> Vec<Slot> {
+        let (out, kept) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|s| which(s));
+        self.slots = kept;
+        out
+    }
 }
 
 struct App {
     next: AtomicU64,
-    model: Mutex<Model>,
-    /// The engine's thread: joined on unload, once the device memory is given back.
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    models: Mutex<Models>,
     loader: Box<dyn Loader>,
     o: ServeOptions,
 }
 
 impl App {
-    fn ready(&self) -> Option<Arc<Ready>> {
-        match &*self.model.lock().unwrap() {
-            Model::Ready(l) => Some(l.clone()),
-            _ => None,
+    /// The model of a request (see [`Models::pick`]), or the answer that says why there is none:
+    /// 503 before a model is ready, 400 when several are loaded and none serves the route.
+    fn route(&self, role: Role, body: &Value) -> Result<Arc<Ready>, Response> {
+        let models = self.models.lock().unwrap();
+        if let Some(ready) = models.pick(role, body["model"].as_str()) {
+            return Ok(ready);
         }
+        if models.loading().is_none() && models.ready().next().is_some() {
+            let names: Vec<&str> = models.ready().map(|r| r.model.as_str()).collect();
+            return Err(error(
+                400,
+                error_body(
+                    400,
+                    "invalid_request_error",
+                    &format!(
+                        "no loaded model serves {} (loaded: {})",
+                        role.route(),
+                        names.join(", ")
+                    ),
+                ),
+            ));
+        }
+        Err(error(
+            503,
+            error_body(503, "unavailable_error", &models.not_ready()),
+        ))
     }
 
-    /// Why a request cannot run: no model, a model loading, a load that failed.
     fn not_ready(&self) -> Response {
-        let message = match &*self.model.lock().unwrap() {
-            Model::Loading { .. } => "Loading model".to_string(),
-            Model::Failed { error, .. } => format!("the model failed to load: {error}"),
-            _ => "no model loaded".to_string(),
-        };
-        error(503, error_body(503, "unavailable_error", &message))
+        error(
+            503,
+            error_body(
+                503,
+                "unavailable_error",
+                &self.models.lock().unwrap().not_ready(),
+            ),
+        )
+    }
+
+    fn set(&self, key: u64, state: Phase) {
+        if let Some(slot) = self
+            .models
+            .lock()
+            .unwrap()
+            .slots
+            .iter_mut()
+            .find(|s| s.key == key)
+        {
+            slot.state = state;
+        }
     }
 }
 
-/// Loads `dir` on a thread of its own, which then runs the model's worker. The model before it, if
-/// any, is unloaded first.
-fn start_load(app: &Arc<App>, dir: PathBuf, alias: Option<String>) -> Result<(), String> {
-    {
-        let mut model = app.model.lock().unwrap();
-        if let Model::Loading { dir: other } = &*model {
+/// Loads `spec`: the models before it are unloaded first, or, with `add`, only the one of the same
+/// name or directory. One load at a time: refused while another is in progress.
+fn start_load(app: &Arc<App>, spec: Spec, add: bool) -> Result<(), String> {
+    let (key, previous) = {
+        let mut models = app.models.lock().unwrap();
+        if let Some(other) = models.loading() {
             return Err(format!("{} is loading", other.display()));
         }
         progress::begin();
-        let previous = std::mem::replace(&mut *model, Model::Loading { dir: dir.clone() });
-        // The thread taken under the model's lock, with the model it serves.
-        let thread = app.thread.lock().unwrap().take();
-        drop(model);
-        if let Model::Ready(ready) = previous {
-            unload(&ready, thread);
+        let name = Slot {
+            key: 0,
+            dir: spec.dir.clone(),
+            alias: spec.alias.clone(),
+            state: Phase::Loading,
+            thread: None,
+        }
+        .name();
+        let previous = models.take(|s| !add || s.dir == spec.dir || s.name() == name);
+        (models.push(&spec), previous)
+    };
+    previous.into_iter().for_each(unload);
+    spawn_load(app, key, spec).inspect_err(|e| app.set(key, Phase::Failed(e.clone())))
+}
+
+/// The next model of the command line, if any and if no load is in progress.
+fn start_queued(app: &Arc<App>) {
+    let next = {
+        let mut models = app.models.lock().unwrap();
+        if models
+            .slots
+            .iter()
+            .any(|s| matches!(s.state, Phase::Loading))
+        {
+            return;
+        }
+        models.queue.pop_front().map(|spec| {
+            progress::begin();
+            (models.push(&spec), spec)
+        })
+    };
+    if let Some((key, spec)) = next {
+        if let Err(e) = spawn_load(app, key, spec) {
+            eprintln!("[serve] {e}");
+            app.set(key, Phase::Failed(e));
         }
     }
+}
+
+/// Loads the model of slot `key` on a thread of its own, which then runs the model's worker.
+fn spawn_load(app: &Arc<App>, key: u64, spec: Spec) -> Result<(), String> {
     let shared = app.clone();
     let app = app.clone();
-    let dir_failed = dir.clone();
-    // The model's lock held until the thread is stored: the thread cannot mark its model ready, nor
-    // an unload take that model, before its handle is where the unload looks for it.
-    let mut model = shared.model.lock().unwrap();
-    let spawned = std::thread::Builder::new()
+    // The models' lock held until the thread is stored in its slot: the thread cannot mark its
+    // model ready, nor an unload take that slot, before its handle is where the unload looks
+    // for it.
+    let mut models = shared.models.lock().unwrap();
+    let thread = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
+            let Spec { dir, alias } = spec;
             let (tx, rx) = std::sync::mpsc::channel::<Job>();
             // A panic of the loader or of the worker leaves the model failed, with its message,
             // instead of loading or ready for good.
             let loaded = catch(|| app.loader.load(&dir, alias, &app.o)).and_then(|r| r);
             match loaded {
                 Ok(l) => {
+                    if app.o.several {
+                        eprintln!(
+                            "[serve] {}: ready ({})",
+                            l.model,
+                            l.roles.names().join(", ")
+                        );
+                    }
                     let ready = Arc::new(Ready {
                         jobs: Mutex::new(Some(tx)),
                         template: l.template,
@@ -520,39 +893,32 @@ fn start_load(app: &Arc<App>, dir: PathBuf, alias: Option<String>) -> Result<(),
                         family: l.family,
                         props: l.props,
                         model: l.model,
+                        roles: l.roles,
                     });
-                    *app.model.lock().unwrap() = Model::Ready(ready.clone());
+                    app.set(key, Phase::Ready(ready));
+                    start_queued(&app);
                     let run = l.run;
                     match catch(move || run(rx)) {
                         Ok(()) => eprintln!("[serve] {}: unloaded", dir.display()),
                         Err(error) => {
                             eprintln!("[serve] {}: {error}", dir.display());
-                            let mut model = app.model.lock().unwrap();
-                            // Only the model this thread served: an unload may have replaced it.
-                            if matches!(&*model, Model::Ready(r) if Arc::ptr_eq(r, &ready)) {
-                                *model = Model::Failed { dir, error };
-                            }
+                            // Only the slot this thread served (its key): an unload may have taken
+                            // it.
+                            app.set(key, Phase::Failed(error));
                         }
                     }
                 }
                 Err(error) => {
                     eprintln!("[serve] {}: {error}", dir.display());
-                    *app.model.lock().unwrap() = Model::Failed { dir, error };
+                    app.set(key, Phase::Failed(error));
+                    start_queued(&app);
                 }
             }
         })
-        .map_err(|e| format!("the engine's thread: {e}"));
-    match spawned {
-        Ok(thread) => *shared.thread.lock().unwrap() = Some(thread),
-        Err(error) => {
-            *model = Model::Failed {
-                dir: dir_failed,
-                error: error.clone(),
-            };
-            return Err(error);
-        }
+        .map_err(|e| format!("the engine's thread: {e}"))?;
+    if let Some(slot) = models.slots.iter_mut().find(|s| s.key == key) {
+        slot.thread = Some(thread);
     }
-    drop(model);
     Ok(())
 }
 
@@ -569,11 +935,12 @@ fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// The worker's queue closed: it ends after its current request, and the engine, dropped with it,
-/// frees the memory. `thread` is the one that served `ready`, taken under the model's lock with it:
-/// a load started since has a thread of its own, which this does not wait for.
-fn unload(ready: &Ready, thread: Option<std::thread::JoinHandle<()>>) {
-    ready.jobs.lock().unwrap().take();
-    if let Some(thread) = thread {
+/// frees the device's memory.
+fn unload(mut slot: Slot) {
+    if let Phase::Ready(ready) = &slot.state {
+        ready.jobs.lock().unwrap().take();
+    }
+    if let Some(thread) = slot.thread.take() {
         let _ = thread.join();
     }
 }
@@ -584,9 +951,8 @@ fn loading(dir: &Path) -> Value {
     json!({ "model": dir.display().to_string(), "stage": p.stage, "progress": p.fraction, "seconds": p.seconds })
 }
 
-/// `ok` once the model answers; 503 before, as llama-server while it loads, with how far the load
-/// is. `--api-key-file`'s key: the first line of the file, which only its owner may read (the key
-/// is never printed).
+/// `--api-key-file`'s key: the first line of the file, which only its owner may read (the key is
+/// never printed).
 fn read_key(path: &str) -> Result<String, String> {
     #[cfg(unix)]
     {
@@ -645,36 +1011,25 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
     next.run(req).await
 }
 
+/// `ok` once the model answers (several: once every one does); 503 before, as llama-server while it
+/// loads, with how far the load is.
 async fn health(State(app): State<Arc<App>>) -> Response {
-    let body = match &*app.model.lock().unwrap() {
-        Model::Ready(_) => return Json(json!({ "status": "ok" })).into_response(),
-        Model::Loading { dir } => json!({ "status": "loading", "loading": loading(dir) }),
-        Model::Failed { dir, error } => {
-            json!({ "status": "error", "model": dir.display().to_string(), "error": error })
-        }
-        Model::Empty => json!({ "status": "no_model" }),
-    };
-    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+    match app.models.lock().unwrap().health() {
+        None => Json(json!({ "status": "ok" })).into_response(),
+        Some(body) => (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response(),
+    }
 }
 
 /// llama-server's `/props` once the model is ready; before, `model_state` (`empty`, `loading`,
-/// `error`) and, while it loads, `loading` (stage, progress from 0 to 1, seconds).
+/// `error`) and, while it loads, `loading` (stage, progress from 0 to 1, seconds). Several models:
+/// the chat model's, and `models` lists them.
 async fn props_route(State(app): State<Arc<App>>) -> Json<Value> {
-    let build_info = app.loader.build_info();
-    Json(match &*app.model.lock().unwrap() {
-        Model::Ready(l) => l.props.clone(),
-        Model::Loading { dir } => {
-            json!({ "build_info": build_info, "model_state": "loading", "loading": loading(dir) })
-        }
-        Model::Failed { dir, error } => {
-            json!({ "build_info": build_info, "model_state": "error", "model_path": dir.display().to_string(), "error": error })
-        }
-        Model::Empty => json!({ "build_info": build_info, "model_state": "empty" }),
-    })
+    Json(app.models.lock().unwrap().props(app.loader.build_info()))
 }
 
 /// `{"model": "<directory>", "alias": "<name>"}`: load it, the current model unloaded first.
-/// Answers at once (202); `/props` follows the load.
+/// Answers at once (202); `/props` follows the load. `"add": true` keeps the models already loaded
+/// (the default when the server started with several), for an engine that holds several.
 async fn load_route(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let Some(dir) = body["model"].as_str().filter(|d| !d.is_empty()) else {
         return error(
@@ -686,11 +1041,28 @@ async fn load_route(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Res
             ),
         );
     };
+    let add = body["add"].as_bool().unwrap_or(app.o.several);
+    if add && !app.loader.several() {
+        return error(
+            400,
+            error_body(
+                400,
+                "invalid_request_error",
+                "\"add\": this engine serves one model per process",
+            ),
+        );
+    }
     // `--alias` names the model of the command line only: another model has its own name.
     let alias = body["alias"].as_str().map(str::to_owned);
-    let (app2, dir) = (app.clone(), PathBuf::from(dir));
+    let (app2, spec) = (
+        app.clone(),
+        Spec {
+            dir: PathBuf::from(dir),
+            alias,
+        },
+    );
     // Unloading the previous model joins its thread: off the async workers.
-    match tokio::task::spawn_blocking(move || start_load(&app2, dir, alias)).await {
+    match tokio::task::spawn_blocking(move || start_load(&app2, spec, add)).await {
         Ok(Ok(())) => (StatusCode::ACCEPTED, props_route(State(app)).await).into_response(),
         Ok(Err(e)) => error(409, error_body(409, "invalid_request_error", &e)),
         Err(e) => error(500, error_body(500, "server_error", &e.to_string())),
@@ -698,31 +1070,51 @@ async fn load_route(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Res
 }
 
 /// The model leaves the device (and the host's memory): the server stays, empty, until the next
-/// `/models/load`.
-async fn unload_route(State(app): State<Arc<App>>) -> Response {
-    let previous = {
-        let mut model = app.model.lock().unwrap();
+/// `/models/load`. Several models: `{"model": NAME}` unloads that one (its name or its directory),
+/// no name unloads them all.
+async fn unload_route(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
+    let named = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["model"].as_str().map(str::to_owned));
+    let (previous, named) = {
+        let mut models = app.models.lock().unwrap();
         // A load cannot be cut short: it goes on.
-        if matches!(&*model, Model::Loading { .. }) {
+        if models.loading().is_some() {
             return error(
                 409,
                 error_body(409, "invalid_request_error", "a model is loading"),
             );
         }
-        let previous = std::mem::replace(&mut *model, Model::Empty);
-        (previous, app.thread.lock().unwrap().take())
+        // One model: it is the one unloaded, whatever the request says.
+        match named.filter(|_| models.several()) {
+            Some(name) => {
+                let previous = models.take(|s| s.is(&name));
+                if previous.is_empty() {
+                    return error(
+                        404,
+                        error_body(404, "not_found_error", &format!("{name}: no such model")),
+                    );
+                }
+                (previous, true)
+            }
+            None => (models.take(|_| true), false),
+        }
     };
-    if let (Model::Ready(ready), thread) = previous {
-        let _ = tokio::task::spawn_blocking(move || unload(&ready, thread)).await;
+    let _ = tokio::task::spawn_blocking(move || previous.into_iter().for_each(unload)).await;
+    if !named {
+        return Json(json!({ "model_state": "empty" })).into_response();
     }
-    Json(json!({ "model_state": "empty" })).into_response()
+    let models = app.models.lock().unwrap();
+    Json(json!({ "model_state": if models.slots.is_empty() { "empty" } else { "ready" }, "models": models.summary() })).into_response()
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     let data: Vec<Value> = app
+        .models
+        .lock()
+        .unwrap()
         .ready()
         .map(|l| json!({ "id": l.model, "object": "model", "owned_by": "herbert" }))
-        .into_iter()
         .collect();
     Json(json!({ "object": "list", "data": data }))
 }
@@ -736,8 +1128,9 @@ fn error(code: u16, body: Value) -> Response {
 }
 
 async fn apply_template(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    let Some(ready) = app.ready() else {
-        return app.not_ready();
+    let ready = match app.route(Role::Any, &body) {
+        Ok(ready) => ready,
+        Err(r) => return r,
     };
     // The family's default, as a chat request renders it.
     let thinking = body
@@ -757,8 +1150,9 @@ async fn apply_template(State(app): State<Arc<App>>, Json(body): Json<Value>) ->
 }
 
 async fn tokenize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    let Some(ready) = app.ready() else {
-        return app.not_ready();
+    let ready = match app.route(Role::Any, &body) {
+        Ok(ready) => ready,
+        Err(r) => return r,
     };
     let content = body["content"].as_str().unwrap_or("");
     let special = body["add_special"].as_bool().unwrap_or(false);
@@ -772,15 +1166,15 @@ async fn tokenize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Respo
 }
 
 async fn embeddings(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    routed(app, body, "embeddings").await
+    routed(app, body, "embeddings", Role::Embeddings).await
 }
 
 async fn rerank(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    routed(app, body, "rerank").await
+    routed(app, body, "rerank", Role::Rerank).await
 }
 
 /// The body marked with its route for the worker; a body that is not a JSON object is a 400.
-async fn routed(app: Arc<App>, mut body: Value, route: &str) -> Response {
+async fn routed(app: Arc<App>, mut body: Value, route: &str, role: Role) -> Response {
     let Some(fields) = body.as_object_mut() else {
         return error(
             400,
@@ -792,13 +1186,14 @@ async fn routed(app: Arc<App>, mut body: Value, route: &str) -> Response {
         );
     };
     fields.insert("__route".into(), json!(route));
-    one_answer(app, body).await
+    one_answer(app, role, body).await
 }
 
 /// A request answered by one message (no stream), through the worker like a chat.
-async fn one_answer(app: Arc<App>, body: Value) -> Response {
-    let Some(ready) = app.ready() else {
-        return app.not_ready();
+async fn one_answer(app: Arc<App>, role: Role, body: Value) -> Response {
+    let ready = match app.route(role, &body) {
+        Ok(ready) => ready,
+        Err(r) => return r,
     };
     let id = app.next.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Out>(4);
@@ -824,8 +1219,9 @@ async fn one_answer(app: Arc<App>, body: Value) -> Response {
 
 async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let stream = body["stream"].as_bool().unwrap_or(false);
-    let Some(ready) = app.ready() else {
-        return app.not_ready();
+    let ready = match app.route(Role::Chat, &body) {
+        Ok(ready) => ready,
+        Err(r) => return r,
     };
     let id = app.next.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Out>(256);
@@ -909,5 +1305,310 @@ mod key_tests {
             .unwrap_err()
             .contains("16 characters"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod several_tests {
+    use super::*;
+
+    fn ready(name: &str, roles: Roles) -> Arc<Ready> {
+        let (tx, _) = std::sync::mpsc::channel::<Job>();
+        Arc::new(Ready {
+            jobs: Mutex::new(Some(tx)),
+            template: Arc::new(
+                Template::from_source(NO_CHAT_TEMPLATE.into(), Family::Gemma).unwrap(),
+            ),
+            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
+            family: Family::Gemma,
+            props: json!({ "model_alias": name, "model_state": "ready" }),
+            model: name.to_string(),
+            roles,
+        })
+    }
+
+    fn slot(key: u64, dir: &str, state: Phase) -> Slot {
+        Slot {
+            key,
+            dir: PathBuf::from(dir),
+            alias: None,
+            state,
+            thread: None,
+        }
+    }
+
+    const CHAT: Roles = Roles {
+        chat: true,
+        embeddings: false,
+        rerank: false,
+    };
+    const EMBED: Roles = Roles {
+        chat: false,
+        embeddings: true,
+        rerank: false,
+    };
+    const RERANK: Roles = Roles {
+        chat: false,
+        embeddings: false,
+        rerank: true,
+    };
+
+    fn trio() -> Models {
+        Models {
+            slots: vec![
+                slot(1, "/m/gemma", Phase::Ready(ready("gemma", CHAT))),
+                slot(2, "/m/embed", Phase::Ready(ready("embed", EMBED))),
+                slot(3, "/m/rerank", Phase::Ready(ready("rerank", RERANK))),
+            ],
+            ..Models::default()
+        }
+    }
+
+    fn picked(m: &Models, role: Role, wanted: Option<&str>) -> Option<String> {
+        m.pick(role, wanted).map(|r| r.model.clone())
+    }
+
+    #[test]
+    fn a_model_is_a_directory_or_a_name_and_a_directory() {
+        assert_eq!(
+            Spec::parse("/m/gemma"),
+            Spec {
+                dir: "/m/gemma".into(),
+                alias: None
+            }
+        );
+        assert_eq!(
+            Spec::parse("org/name=/m/x"),
+            Spec {
+                dir: "/m/x".into(),
+                alias: Some("org/name".into())
+            }
+        );
+        assert_eq!(
+            Spec::parse("=/m/x"),
+            Spec {
+                dir: "=/m/x".into(),
+                alias: None
+            }
+        );
+        // A directory that exists is a directory, whatever its name holds.
+        let dir = std::env::temp_dir().join(format!("herbert-spec-{}=x", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            Spec::parse(dir.to_str().unwrap()),
+            Spec {
+                dir: dir.clone(),
+                alias: None
+            }
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_model_takes_every_route_and_answers_as_before() {
+        let m = Models {
+            slots: vec![slot(1, "/m/embed", Phase::Ready(ready("embed", EMBED)))],
+            ..Models::default()
+        };
+        for role in [Role::Chat, Role::Embeddings, Role::Rerank, Role::Any] {
+            assert_eq!(picked(&m, role, None).as_deref(), Some("embed"));
+            assert_eq!(picked(&m, role, Some("another")).as_deref(), Some("embed"));
+        }
+        assert_eq!(m.health(), None);
+        assert_eq!(
+            m.props("b".into()),
+            json!({ "model_alias": "embed", "model_state": "ready" })
+        );
+        assert_eq!(
+            Models::default().health(),
+            Some(json!({ "status": "no_model" }))
+        );
+        assert_eq!(
+            Models::default().props("b".into()),
+            json!({ "build_info": "b", "model_state": "empty" })
+        );
+        assert_eq!(Models::default().not_ready(), "no model loaded");
+        let failed = Models {
+            slots: vec![slot(1, "/m/x", Phase::Failed("no".into()))],
+            ..Models::default()
+        };
+        assert_eq!(
+            failed.health(),
+            Some(json!({ "status": "error", "model": "/m/x", "error": "no" }))
+        );
+        assert_eq!(
+            failed.props("b".into()),
+            json!({ "build_info": "b", "model_state": "error", "model_path": "/m/x", "error": "no" })
+        );
+        assert_eq!(failed.not_ready(), "the model failed to load: no");
+        assert_eq!(picked(&failed, Role::Chat, None), None);
+        let loading = Models {
+            slots: vec![slot(1, "/m/x", Phase::Loading)],
+            ..Models::default()
+        };
+        let h = loading.health().unwrap();
+        assert_eq!(
+            (
+                h["status"].as_str(),
+                h["loading"]["model"].as_str(),
+                h.get("models")
+            ),
+            (Some("loading"), Some("/m/x"), None)
+        );
+        let p = loading.props("b".into());
+        assert_eq!(
+            (
+                p["model_state"].as_str(),
+                p["loading"]["model"].as_str(),
+                p.get("models")
+            ),
+            (Some("loading"), Some("/m/x"), None)
+        );
+        assert_eq!(loading.not_ready(), "Loading model");
+    }
+
+    #[test]
+    fn several_models_each_take_their_route() {
+        let m = trio();
+        assert_eq!(picked(&m, Role::Chat, None).as_deref(), Some("gemma"));
+        assert_eq!(picked(&m, Role::Embeddings, None).as_deref(), Some("embed"));
+        assert_eq!(picked(&m, Role::Rerank, None).as_deref(), Some("rerank"));
+        // A name the server does not hold, or one of a model that does not serve the route: the
+        // route's model.
+        assert_eq!(
+            picked(&m, Role::Embeddings, Some("text-embedding-3-small")).as_deref(),
+            Some("embed")
+        );
+        assert_eq!(
+            picked(&m, Role::Embeddings, Some("gemma")).as_deref(),
+            Some("embed")
+        );
+        // `/tokenize`, `/apply-template`: the chat model, or the one named.
+        assert_eq!(picked(&m, Role::Any, None).as_deref(), Some("gemma"));
+        assert_eq!(
+            picked(&m, Role::Any, Some("rerank")).as_deref(),
+            Some("rerank")
+        );
+        assert_eq!(m.health(), None);
+        let p = m.props("b".into());
+        assert_eq!(p["model_alias"], "gemma");
+        assert_eq!(
+            p["models"],
+            json!([
+                { "id": "gemma", "state": "ready", "roles": ["chat"] },
+                { "id": "embed", "state": "ready", "roles": ["embeddings"] },
+                { "id": "rerank", "state": "ready", "roles": ["rerank"] },
+            ])
+        );
+    }
+
+    #[test]
+    fn the_model_named_is_taken_among_those_of_its_route() {
+        let mut m = trio();
+        m.slots
+            .push(slot(4, "/m/embed2", Phase::Ready(ready("embed2", EMBED))));
+        assert_eq!(picked(&m, Role::Embeddings, None).as_deref(), Some("embed"));
+        assert_eq!(
+            picked(&m, Role::Embeddings, Some("embed2")).as_deref(),
+            Some("embed2")
+        );
+        // Without a chat model, no model for a chat; `/tokenize` takes the first.
+        let no_chat = Models {
+            slots: m.take(|s| s.key != 1),
+            ..Models::default()
+        };
+        assert_eq!(picked(&no_chat, Role::Chat, None), None);
+        assert_eq!(picked(&no_chat, Role::Any, None).as_deref(), Some("embed"));
+    }
+
+    #[test]
+    fn health_waits_for_every_model() {
+        // The first is ready, the second loads, the third waits.
+        let mut m = Models {
+            slots: vec![
+                slot(1, "/m/gemma", Phase::Ready(ready("gemma", CHAT))),
+                slot(2, "/m/embed", Phase::Loading),
+            ],
+            queue: [Spec {
+                dir: "/m/rerank".into(),
+                alias: Some("org/rerank".into()),
+            }]
+            .into(),
+            keys: 2,
+        };
+        let h = m.health().unwrap();
+        assert_eq!(
+            (h["status"].as_str(), h["loading"]["model"].as_str()),
+            (Some("loading"), Some("/m/embed"))
+        );
+        assert_eq!(
+            h["models"],
+            json!([
+                { "id": "gemma", "state": "ready", "roles": ["chat"] },
+                { "id": "embed", "state": "loading" },
+                { "id": "org/rerank", "state": "queued" },
+            ])
+        );
+        assert_eq!(m.props("b".into())["model_state"], "loading");
+        // The chat model answers while the others load; the others' routes wait.
+        assert_eq!(picked(&m, Role::Chat, None).as_deref(), Some("gemma"));
+        assert_eq!(picked(&m, Role::Embeddings, None), None);
+        assert_eq!(m.not_ready(), "Loading model");
+        // Between two loads the next one of the queue is the load in progress.
+        m.slots[1].state = Phase::Ready(ready("embed", EMBED));
+        assert_eq!(m.health().unwrap()["loading"]["model"], "/m/rerank");
+        // A load that failed: 503 with the error, the models that loaded still served.
+        let spec = m.queue.pop_front().unwrap();
+        let key = m.push(&spec);
+        assert_eq!(key, 3);
+        m.slots[2].state = Phase::Failed("no".into());
+        let h = m.health().unwrap();
+        assert_eq!(
+            (
+                h["status"].as_str(),
+                h["model"].as_str(),
+                h["error"].as_str()
+            ),
+            (Some("error"), Some("/m/rerank"), Some("no"))
+        );
+        assert_eq!(
+            h["models"][2],
+            json!({ "id": "org/rerank", "state": "error", "error": "no" })
+        );
+        assert_eq!(m.props("b".into())["model_alias"], "gemma");
+        // Unloaded by its name or its directory, the server is ready.
+        assert!(
+            m.slots[2].is("org/rerank") && m.slots[2].is("/m/rerank") && !m.slots[2].is("rerank")
+        );
+        assert_eq!(m.take(|s| s.is("org/rerank")).len(), 1);
+        assert_eq!(m.health(), None);
+    }
+
+    struct One;
+    impl Loader for One {
+        fn build_info(&self) -> String {
+            "one".into()
+        }
+        fn load(&self, _: &Path, _: Option<String>, _: &ServeOptions) -> Result<Loaded, String> {
+            Err("not loaded".into())
+        }
+    }
+
+    #[test]
+    fn several_models_are_refused_by_an_engine_that_holds_one() {
+        let args: Vec<String> = ["/m/a", "--model", "/m/b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let e = start(
+            &args,
+            |_, _| Ok(false),
+            |o| {
+                assert!(o.several);
+                Ok(One)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e, "2 models: this engine serves one model per process");
     }
 }

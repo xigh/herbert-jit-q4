@@ -190,6 +190,9 @@ impl Backend for Cpu {
     fn embedding_dim(&self) -> Option<usize> {
         self.head.embedding_dim()
     }
+    fn reranks(&self) -> bool {
+        matches!(self.head, Head::Reranker(_))
+    }
     fn score(&mut self, ids: &[u32]) -> Result<f32> {
         if !matches!(self.head, Head::Reranker(_)) {
             return Err("this model is not a reranker".into());
@@ -536,6 +539,9 @@ impl Backend for crate::engine::xlmr::XlmrEngine {
     }
     fn embedding_dim(&self) -> Option<usize> {
         crate::engine::xlmr::XlmrEngine::embedding_dim(self)
+    }
+    fn reranks(&self) -> bool {
+        self.c.kind == crate::engine::xlmr::Kind::Reranker
     }
     fn score(&mut self, ids: &[u32]) -> Result<f32> {
         crate::engine::xlmr::XlmrEngine::score(self, ids).map_err(|e| e.to_string())

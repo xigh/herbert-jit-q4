@@ -27,4 +27,4 @@ pub mod server;
 pub mod worker;
 
 pub use backend::{Audio, AudioFraming, Backend, Medium, Vision};
-pub use server::{loaded, run, run_with, Loaded, Loader, ServeOptions, USAGE};
+pub use server::{loaded, run, run_with, Loaded, Loader, Roles, ServeOptions, USAGE};

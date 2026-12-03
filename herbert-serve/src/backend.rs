@@ -158,6 +158,12 @@ pub trait Backend: 'static {
     fn score(&mut self, _ids: &[u32]) -> Result<f32> {
         Err("this model is not a reranker".into())
     }
+    /// Whether the model is a reranker ([`Backend::score`] answers): `/v1/rerank` is its route when
+    /// the server holds several models. The server also knows a Qwen3 reranker and a ColBERT
+    /// model from their directory.
+    fn reranks(&self) -> bool {
+        false
+    }
     /// [`Backend::embed`] of several inputs of text, in order. By default one by one, the state
     /// reset after each; an engine that runs several inputs at once (XLM-RoBERTa's encoder)
     /// overrides it. The server resets the state after.

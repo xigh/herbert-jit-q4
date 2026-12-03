@@ -1,5 +1,6 @@
 //! ```text
 //! herbert-jit-llama-serve [MODEL_DIR | org/name[@revision]] [options]
+//! herbert-jit-llama-serve --model M --model M [--model M ...] [options]
 //! herbert-jit-llama-serve service install|uninstall|start|stop|status [--name NAME] [MODEL [options]]
 //! ```
 //!
@@ -15,6 +16,20 @@
 //!
 //! The port opens first; the model loads after (MODEL_DIR), or on `POST /models/load {"model":
 //! DIR}`, and leaves on `POST /models/unload` (the memory given back, the server still up).
+//!
+//! Several models in one process, on one port (`--model M`, twice or more; M as MODEL_DIR, or
+//! `NAME=M` to name it in the API): a chat model, an embedding model and a reranker behind
+//! `/v1/chat/completions`, `/v1/embeddings` and `/v1/rerank` (herbert-serve routes each request to
+//! the model that serves its route, the one its `model` names when several do). They load one after
+//! the other and share the options of the command line, the pool (`--threads` workers,
+//! one model computing at a time: the pool runs one collective at a time) and the kernel settings,
+//! which this engine holds once per process: on AArch64 a chat model then takes its bf16
+//! projections on Apple's AMX as the encoders do (`--amx`; `HERBERT_ENCODER_AMX=0` leaves both on
+//! the vector kernel), and a model whose settings differ from the first one's (`--tune
+//! emb.weights=16` beside a `--q4` chat model, a Qwen3 encoder beside a Gemma chat model) is
+//! refused at its load: it goes in a process of its own. Without `--q4` or `--int8` the chat model
+//! is in bf16 and the encoders in Q4 (their default): give one of them, or `--tune emb.weights=16`
+//! for bf16 everywhere.
 //!
 //! Gemma 4 keeps the prefix a request shares with the previous one in its K/V cache, and with
 //! `--side-slot 1` one more conversation aside (two snapshots of the whole context in
@@ -212,7 +227,43 @@ impl Loader for Jit {
         )
     }
 
+    /// Several models in one process: one pool (a collective at a time) and one set of kernel
+    /// settings for them all.
+    fn several(&self) -> bool {
+        true
+    }
+
     fn load(
+        &self,
+        model_dir: &Path,
+        alias: Option<String>,
+        so: &ServeOptions,
+    ) -> Result<Loaded, String> {
+        self.load_model(model_dir, alias, so).map_err(|e| {
+            if e.contains("one Engine per process") {
+                format!("{e}: the models of one process share their kernel settings, and this one's are not those of the first model loaded (a chat model in bf16 beside encoders in Q4, their default: give --q4, --int8 or --tune emb.weights=16; a model added by /models/load to a server started with one: start the server with every --model; a Qwen3 encoder, Qwen2.5 or Apertus beside another family: no settings in common); serve it from a process of its own")
+            } else {
+                e
+            }
+        })
+    }
+}
+
+impl Jit {
+    /// The tuning of a chat model. Beside other models (`--model`, twice or more) on AArch64, its
+    /// bf16 projections on Apple's AMX when the encoders' are ([`Jit::encoder_tuning`]): the
+    /// kernel settings are the process's, and a chat model without AMX would refuse the
+    /// encoders (or they it).
+    fn chat_tuning(&self, so: &ServeOptions) -> Tuning {
+        let mut t = self.tuning.clone();
+        if so.several && self.encoder_tuning().kernels.gemm_amx && !t.kernels.gemm_amx {
+            t.kernels.gemm_amx = true;
+            eprintln!("[tuning] several models: the chat model's bf16 projections on AMX, as the encoders' (--amx)");
+        }
+        t
+    }
+
+    fn load_model(
         &self,
         model_dir: &Path,
         alias: Option<String>,
@@ -341,7 +392,7 @@ impl Loader for Jit {
         // keeps the tuning.
         let head = herbert_serve::qwen3::head(&dir)?;
         let tuning = if matches!(head, herbert_serve::qwen3::Head::Lm) {
-            self.tuning.clone()
+            self.chat_tuning(so)
         } else {
             // An input in one prefill pass (`--ctx` rows at most), the norms, residual additions
             // and the chain around the attention on the whole team, as Qwen2.5
@@ -445,7 +496,69 @@ fn main() {
         },
         _ => {}
     }
+    if let Err(e) = resolve_models(&mut args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
     serve(args);
+}
+
+/// Each `--model M` (or `--model NAME=M`) whose M is a model of Hugging Face
+/// (`org/name[@revision]`, not a directory that exists): downloaded into the Hub's cache as the
+/// first model is, and written `NAME=DIR` for herbert-serve, its repository the name the API
+/// reports unless NAME says another.
+fn resolve_models(args: &mut [String]) -> Result<(), String> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--model" {
+            let value = args[i + 1].clone();
+            let (name, model) = match value.split_once('=') {
+                Some((n, m)) if !n.is_empty() && !m.is_empty() && !Path::new(&value).exists() => {
+                    (Some(n.to_string()), m.to_string())
+                }
+                _ => (None, value.clone()),
+            };
+            let dir = herbert_jit_q4::hub::model_dir(&model)?;
+            args[i + 1] = match name.or_else(|| herbert_jit_q4::hub::alias_for(&model)) {
+                Some(name) => format!("{name}={}", dir.display()),
+                None => dir.to_string_lossy().into_owned(),
+            };
+            i += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_models;
+
+    #[test]
+    fn a_model_that_is_a_directory_stays_as_given() {
+        let dir = std::env::temp_dir().join(format!("herbert-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        // Neither a directory nor `org/name`: left to the loader, which says what is wrong.
+        let mut args: Vec<String> = [
+            d,
+            "--model",
+            d,
+            "--q4",
+            "--model",
+            &format!("mine={d}"),
+            "--model",
+            "nowhere",
+            "--model",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let before = args.clone();
+        resolve_models(&mut args).unwrap();
+        assert_eq!(args, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 fn serve(args: Vec<String>) {
