@@ -393,6 +393,9 @@ impl Config {
         ) {
             return Self::from_qwen2(&root, text, model_type);
         }
+        if model_type == "qwen3_vl_text" || model_type == "qwen3_vl" {
+            return Self::from_qwen3_vl(&root, text);
+        }
         if model_type == "ministral3" {
             return Self::from_ministral3(&root, text, model_type);
         }
@@ -410,7 +413,7 @@ impl Config {
             .contains(&model_type.as_str())
         {
             return Err(HerbertError::Config(format!(
-                "model_type {model_type:?}: this engine serves qwen3_5 and qwen3_5_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl_moe (text), smollm3, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
+                "model_type {model_type:?}: this engine serves qwen3_5 and qwen3_5_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl (text), qwen3_vl_moe (text), smollm3, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
             )));
         }
         let head_dim = usize_of("head_dim")?;
@@ -679,6 +682,53 @@ impl Config {
             qwen_vl: None,
         };
         config.validate()?;
+        Ok(config)
+    }
+
+    /// The text tower of a dense Qwen3-VL checkpoint (`qwen3_vl`,
+    /// `Qwen3VLForConditionalGeneration`; Qwen3-VL-Embedding): a Qwen3 under `text_config`, its
+    /// tensors under `model.language_model.`, the vision tower's skipped. Its rotation is MRoPE
+    /// (`rope_scaling.mrope_section`, each pair of dimensions given the time, height or width
+    /// position); text alone has the three positions equal, so every pair turns by `position ·
+    /// θ^(-2i/d)` as in a 1-D RoPE over the whole head: the sections must cover the head (`2 ·
+    /// Σ sections = head_dim`) and the model is read as `qwen3`. Images are not served (no
+    /// vision tower in this engine).
+    fn from_qwen3_vl(root: &Value, text: &Value) -> Result<Self> {
+        let mut t = text.clone();
+        let Some(obj) = t.as_object_mut() else {
+            return Err(HerbertError::Config(
+                "config.json: text_config is not an object".into(),
+            ));
+        };
+        if let Some(tie) = root.get("tie_word_embeddings") {
+            obj.insert("tie_word_embeddings".into(), tie.clone());
+        }
+        if let Some(rs) = obj.get("rope_scaling").filter(|v| !v.is_null()) {
+            let kind = rs
+                .get("rope_type")
+                .or_else(|| rs.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            if kind != "default" && kind != "mrope" {
+                return Err(HerbertError::Config(format!(
+                    "config.json: qwen3_vl with rope_type {kind:?} is not served"
+                )));
+            }
+            let head_dim = obj.get("head_dim").and_then(Value::as_u64).unwrap_or(0);
+            let sections: u64 = rs
+                .get("mrope_section")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).sum())
+                .unwrap_or(head_dim / 2);
+            if 2 * sections != head_dim {
+                return Err(HerbertError::Config(format!(
+                    "config.json: qwen3_vl mrope_section covers {} of head_dim {head_dim}",
+                    2 * sections
+                )));
+            }
+        }
+        let mut config = Self::from_qwen2(&t, &t, "qwen3".into())?;
+        config.model_type = "qwen3_vl".into();
         Ok(config)
     }
 

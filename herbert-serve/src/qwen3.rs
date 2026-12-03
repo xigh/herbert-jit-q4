@@ -8,6 +8,14 @@
 //!   the client's (`Instruct: Given a web search query, retrieve relevant passages that answer the
 //!   query\nQuery:` and the query right after, the model card's `prompts.query`); a document is
 //!   sent as it is.
+//! - Qwen3-VL-Embedding (`model_type` `qwen3_vl`, text only here): the same last token, but the
+//!   input is first put in the model's chat template, its instruction as the system message
+//!   (`<|im_start|>system\n{instruction}<|im_end|>\n
+//!   <|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n`, then the tokenizer's
+//!   `<|endoftext|>`), as the model's `scripts/qwen3_vl_embedding.py` does ([`vl_prompt`]). The
+//!   instruction is the request's (`instruction`), else the template's `default_system_message` («
+//!   Represent the user's input. »); one that does not end with a punctuation mark gets a `.`, as
+//!   the script adds it.
 //! - Qwen3-Reranker (`1_LogitScore`, or `CrossEncoder` in `config_sentence_transformers.json`, or
 //!   `reranker` in the directory's name): the pair in the model's prompt ([`Reranker::prompt`]: its
 //!   system message "Judge whether the Document meets the requirements…", `<Instruct>`, `<Query>`,
@@ -28,13 +36,19 @@ use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use tokenizers::Tokenizer;
+use unicode_categories::UnicodeCategories;
 
 /// How the server reads a Qwen3 checkpoint.
 pub enum Head {
     /// A chat model: the logits.
     Lm,
-    /// An embedding model: the last token's hidden state, `dim` values.
-    Embedding { dim: usize },
+    /// An embedding model: the last token's hidden state, `dim` values. `instruction`:
+    /// Qwen3-VL-Embedding's default instruction, the input then put in its chat template
+    /// ([`vl_prompt`]); `None`, the input as it is.
+    Embedding {
+        dim: usize,
+        instruction: Option<String>,
+    },
     /// A reranker: the pair in its prompt, `yes` against `no`.
     Reranker(Reranker),
 }
@@ -78,9 +92,12 @@ pub fn head(dir: &Path) -> Result<Head, String> {
     let config = json(&dir.join("config.json")).ok_or("config.json: unreadable")?;
     let text = config.get("text_config").unwrap_or(&config);
     let model_type = text["model_type"].as_str().unwrap_or_default();
-    if model_type != "qwen3" && model_type != "qwen2" {
+    let vl = model_type == "qwen3_vl_text";
+    if model_type != "qwen3" && model_type != "qwen2" && !vl {
         return Ok(Head::Lm);
     }
+    // Qwen3-VL-Embedding: the template's default instruction.
+    let instruction = vl.then(|| default_instruction(dir));
     let hidden = text["hidden_size"]
         .as_u64()
         .ok_or("config.json: no hidden_size")? as usize;
@@ -157,11 +174,13 @@ pub fn head(dir: &Path) -> Result<Head, String> {
     }
     // A pooling module: the last token's, nothing after it but the normalization (no `Dense`).
     if let Some((_, p)) = modules.iter().find(|(t, _)| t.ends_with("Pooling")) {
-        if model_type != "qwen3" {
+        if model_type != "qwen3" && !vl {
             return Ok(Head::Lm);
         }
         let pc =
             json(&dir.join(p).join("config.json")).ok_or(format!("{p}/config.json: unreadable"))?;
+        // Two schemas: `pooling_mode_lasttoken: true` (Qwen3-Embedding), `pooling_mode:
+        // "lasttoken"` (newer packagings).
         if pc["pooling_mode_lasttoken"].as_bool() != Some(true)
             && pc["pooling_mode"].as_str() != Some("lasttoken")
         {
@@ -177,10 +196,14 @@ pub fn head(dir: &Path) -> Result<Head, String> {
             .or_else(|| pc["embedding_dimension"].as_u64());
         return Ok(Head::Embedding {
             dim: dim.map_or(hidden, |d| d as usize),
+            instruction,
         });
     }
-    if model_type == "qwen3" && modules.is_empty() && name.contains("embedding") {
-        return Ok(Head::Embedding { dim: hidden });
+    if (model_type == "qwen3" || vl) && modules.is_empty() && name.contains("embedding") {
+        return Ok(Head::Embedding {
+            dim: hidden,
+            instruction,
+        });
     }
     Ok(Head::Lm)
 }
@@ -189,7 +212,7 @@ impl Head {
     /// The size of the vectors of an embedding model.
     pub fn embedding_dim(&self) -> Option<usize> {
         match self {
-            Head::Embedding { dim } => Some(*dim),
+            Head::Embedding { dim, .. } => Some(*dim),
             _ => None,
         }
     }
@@ -198,8 +221,15 @@ impl Head {
     pub fn describe(&self) -> String {
         match self {
             Head::Lm => "language model".into(),
-            Head::Embedding { dim } => {
-                format!("Qwen3 embedding model: the last token's hidden state, {dim} values")
+            Head::Embedding {
+                dim,
+                instruction: None,
+            } => format!("Qwen3 embedding model: the last token's hidden state, {dim} values"),
+            Head::Embedding {
+                dim,
+                instruction: Some(i),
+            } => {
+                format!("Qwen3-VL embedding model (text): the input in the chat template, default instruction {i:?}, the last token's hidden state, {dim} values")
             }
             Head::Reranker(r) => match r.form {
                 Form::Qwen3 => format!(
@@ -213,6 +243,48 @@ impl Head {
             },
         }
     }
+}
+
+/// Qwen3-VL-Embedding's default instruction: `default_system_message` in `chat_template.jinja` (or
+/// in the `chat_template` of `tokenizer_config.json`), else the model card's.
+fn default_instruction(dir: &Path) -> String {
+    const CARD: &str = "Represent the user's input.";
+    let source = std::fs::read_to_string(dir.join("chat_template.jinja"))
+        .ok()
+        .or_else(|| {
+            json(&dir.join("tokenizer_config.json"))
+                .and_then(|c| c["chat_template"].as_str().map(str::to_string))
+        });
+    let Some(source) = source else {
+        return CARD.into();
+    };
+    let key = "default_system_message = '";
+    let Some(start) = source.find(key).map(|i| i + key.len()) else {
+        return CARD.into();
+    };
+    let (mut out, mut chars) = (String::new(), source[start..].chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '\'' => return out,
+            c => out.push(c),
+        }
+    }
+    CARD.into()
+}
+
+/// Qwen3-VL-Embedding's input for `text`: the chat template's rendering of the system message
+/// (`instruction`, a `.` added when it does not end with a punctuation mark, Unicode's `P*` as the
+/// script's `unicodedata.category`, blanks around it removed) and the user's text, the assistant's
+/// turn opened. The tokenizer then appends `<|endoftext|>`, on which the pooling falls. An empty
+/// text is `NULL`, as in the script.
+pub fn vl_prompt(instruction: &str, text: &str) -> String {
+    let mut i = instruction.trim().to_string();
+    if i.chars().last().is_some_and(|c| !c.is_punctuation()) {
+        i.push('.');
+    }
+    let text = if text.is_empty() { "NULL" } else { text };
+    format!("<|im_start|>system\n{i}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n")
 }
 
 impl Reranker {
@@ -365,5 +437,95 @@ fn f16_to_f32(h: u16) -> f32 {
         -mag
     } else {
         mag
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vl_prompt_instruction() {
+        let p = |i: &str, t: &str| vl_prompt(i, t);
+        assert_eq!(p("Represent the user's input.", "chien"), "<|im_start|>system\nRepresent the user's input.<|im_end|>\n<|im_start|>user\nchien<|im_end|>\n<|im_start|>assistant\n");
+        // A `.` unless the instruction ends with a punctuation mark (Unicode `P*`, not a symbol),
+        // blanks removed.
+        assert!(p("  Retrieve passages  ", "q")
+            .starts_with("<|im_start|>system\nRetrieve passages.<|im_end|>"));
+        assert!(p("Find it?", "q").starts_with("<|im_start|>system\nFind it?<|im_end|>"));
+        assert!(p("Trouve-le »", "q").starts_with("<|im_start|>system\nTrouve-le »<|im_end|>"));
+        assert!(p("Cost in $", "q").starts_with("<|im_start|>system\nCost in $.<|im_end|>"));
+        assert!(p("Le texte", "").contains("<|im_start|>user\nNULL<|im_end|>"));
+    }
+
+    /// With `HERBERT_QWEN3VL_EMB_DIR` (Qwen3-VL-Embedding-2B's directory): the default instruction
+    /// read from its template, and the tokens of [`vl_prompt`] with the tokenizer's
+    /// `<|endoftext|>` equal to those of the model's `scripts/qwen3_vl_embedding.py`
+    /// (`format_model_input`, `_preprocess_inputs`), taken on 15 November 2026.
+    #[test]
+    fn vl_prompt_tokens_as_the_script() {
+        let Ok(dir) = std::env::var("HERBERT_QWEN3VL_EMB_DIR") else {
+            eprintln!("HERBERT_QWEN3VL_EMB_DIR unset: skipped");
+            return;
+        };
+        let dir = Path::new(&dir);
+        let Head::Embedding {
+            instruction: Some(default),
+            dim,
+        } = head(dir).unwrap()
+        else {
+            panic!("not read as Qwen3-VL-Embedding")
+        };
+        assert_eq!(
+            (default.as_str(), dim),
+            ("Represent the user's input.", 2048)
+        );
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let sys_default = [
+            151644, 8948, 198, 65743, 279, 1196, 594, 1946, 13, 151645, 198, 151644, 872, 198,
+        ];
+        let sys_retrieve = [
+            151644, 8948, 198, 87665, 46769, 429, 4226, 279, 3405, 13, 151645, 198, 151644, 872,
+            198,
+        ];
+        let tail = [151645, 198, 151644, 77091, 198, 151643];
+        let cases: [(Option<&str>, &str, &[u32], &[u32]); 5] = [
+            (
+                None,
+                "Le chat dort sur le canapé.",
+                &sys_default,
+                &[2304, 6236, 52434, 1729, 512, 646, 391, 963, 13],
+            ),
+            (
+                None,
+                "A woman playing with her dog on a beach at sunset.",
+                &sys_default,
+                &[
+                    32, 5220, 5619, 448, 1059, 5562, 389, 264, 11321, 518, 42984, 13,
+                ],
+            ),
+            (
+                Some("Retrieve passages that answer the question"),
+                "Quelle est la capitale de la France ?",
+                &sys_retrieve,
+                &[2183, 6712, 1788, 1187, 60410, 1574, 409, 1187, 9625, 937],
+            ),
+            (
+                Some("Retrieve passages that answer the question."),
+                "Paris est la capitale de la France.",
+                &sys_retrieve,
+                &[59604, 1788, 1187, 60410, 1574, 409, 1187, 9625, 13],
+            ),
+            (None, "x", &sys_default, &[87]),
+        ];
+        for (instruction, text, head_ids, body) in cases {
+            let want: Vec<u32> = head_ids.iter().chain(body).chain(&tail).copied().collect();
+            let got = tok
+                .encode(vl_prompt(instruction.unwrap_or(&default), text), true)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            assert_eq!(got, want, "{text:?}");
+        }
     }
 }

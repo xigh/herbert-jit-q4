@@ -44,7 +44,9 @@
 //! `Lfm2BidirectionalModel`: LiquidAI/LFM2.5-Embedding-350M on `/v1/embeddings`,
 //! LFM2.5-ColBERT-350M on `/v1/rerank` by MaxSim, `engine/lfm2enc.rs`; x86-64); their projections
 //! in Q4 by default (`Q4_0`'s grid), bf16 under `--tune emb.weights=16`; the inputs of a request in
-//! blocks of `--ctx` rows. A Qwen3 embedding model or reranker takes the same Q4 default.
+//! blocks of `--ctx` rows. A Qwen3 embedding model or reranker takes the same Q4 default, and so
+//! does Qwen3-VL-Embedding (its text tower, text only; each input in its chat template, the
+//! request's `instruction` as its system message: `herbert_serve::qwen3`).
 //! `HERBERT_ENCODER_TIMES=1` prints the times of each block, `HERBERT_ENCODER_PROFILE=1` (x86-64)
 //! the encoder's time by operation.
 //!

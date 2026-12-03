@@ -451,6 +451,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-stream",
+ "unicode_categories",
 ]
 
 [[package]]

@@ -48,7 +48,8 @@ use crate::image::{self, Image};
 use crate::prefix::PrefixCache;
 use crate::repetition::{digit_mask, RepetitionGuard, RepetitionWatch};
 use herbert_chat::sampler::{Sampler, Sampling, PENALTY_LAST_N};
-use herbert_chat::{Dialect, Piece, Template};
+use herbert_chat::toolcall::{tools_of, Constraint, Look, Phase, ToolChoice, Vocab};
+use herbert_chat::{Dialect, Parser, Piece, Template};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -294,6 +295,120 @@ pub struct Worker<B: Backend> {
     /// The tokens made of digits ([`digit_mask`]), read from the vocabulary at the first
     /// generation that watches.
     digits: Option<Arc<[bool]>>,
+    /// Qwen3-VL-Embedding: its default instruction, each input of `/v1/embeddings` put in its chat
+    /// template ([`crate::qwen3::vl_prompt`]).
+    pub embed_instruction: Option<String>,
+    /// The texts of the vocabulary's tokens, for the constraint of the tool calls: made at the
+    /// first request with tools.
+    vocab: Option<Arc<Vocab>>,
+}
+
+/// One answer's draws: the sampler, the constraint of its tool calls, its parser, the tokens drawn,
+/// the text held back while it may still be a call written in text.
+struct Gen<'c> {
+    sampler: Sampler,
+    cons: Option<Constraint<'c>>,
+    parser: Parser,
+    produced: Vec<u32>,
+    held: Vec<Piece>,
+    /// The index in `produced` where the answer (or what follows its last call) starts, its
+    /// thinking left out.
+    lead_at: usize,
+    /// Whether the start of the answer was found to be text (or a call): no more looking until the
+    /// next one.
+    decided: bool,
+    can_switch: bool,
+    presence: f32,
+    frequency: f32,
+    /// `repetition_penalty` (1: none) and the tokens seen so far, each once (the prompt's, then
+    /// the answer's as they come).
+    repeat: f32,
+    seen: Vec<u32>,
+    seen_set: std::collections::HashSet<u32>,
+    /// `ignore_eos`: the end-of-generation tokens masked, at every step (`true`: a draw that is
+    /// not the argmax) or only when the best token is one of them.
+    ignore_eos: Option<(Vec<u32>, bool)>,
+}
+
+impl Gen<'_> {
+    /// The next token: drawn from the logits masked by the constraint, when the step is
+    /// constrained.
+    fn pick(&mut self, argmax: u32, logits: &[u16]) -> u32 {
+        // `ignore_eos` first: the stops at −∞, the constraint then masks what is left.
+        let unstopped;
+        let (argmax, logits) = match &self.ignore_eos {
+            Some((stops, always)) if *always || stops.contains(&argmax) => {
+                unstopped = without_stops(logits, stops);
+                (unstopped.0, &unstopped.1[..])
+            }
+            _ => (argmax, logits),
+        };
+        let recent = &self.produced[self.produced.len().saturating_sub(PENALTY_LAST_N)..];
+        let (p, f, r) = (self.presence, self.frequency, self.repeat);
+        let seen = &self.seen;
+        let t = match self.cons.as_ref() {
+            None => self
+                .sampler
+                .pick_with(argmax, logits, recent, p, f, r, seen),
+            Some(c) => {
+                let draw = |s: &mut Sampler, m: Option<(u32, Vec<u16>)>| match m {
+                    Some((best, m)) => {
+                        let t = s.pick_with(best, &m, recent, p, f, r, seen);
+                        // A draw that lands past the last token kept by rounding: the best one.
+                        if Constraint::masked_out(&m, t) {
+                            best
+                        } else {
+                            t
+                        }
+                    }
+                    None => s.pick_with(argmax, logits, recent, p, f, r, seen),
+                };
+                let t = draw(&mut self.sampler, c.mask(logits));
+                if c.redraw(t) {
+                    draw(&mut self.sampler, c.mask_always(logits))
+                } else {
+                    t
+                }
+            }
+        };
+        if self.repeat != 1.0 && self.seen_set.insert(t) {
+            self.seen.push(t);
+        }
+        t
+    }
+
+    /// A token drawn (not a stop): the pieces of the answer to send now, and whether the answer is
+    /// a call written in text to take back.
+    fn take(&mut self, tok: &Tokenizer, t: u32) -> (Vec<Piece>, bool) {
+        let pieces = self.parser.push(tok, t);
+        let Some(c) = self.cons.as_mut() else {
+            return (pieces, false);
+        };
+        c.push(t);
+        if c.phase == Phase::Lead && c.content.is_empty() {
+            self.lead_at = self.produced.len();
+            self.decided = false;
+        }
+        if !self.can_switch || self.decided {
+            return (pieces, false);
+        }
+        match c.look() {
+            Look::Maybe => {
+                self.held.extend(pieces);
+                (Vec::new(), false)
+            }
+            Look::Yes => {
+                self.decided = true;
+                (Vec::new(), true)
+            }
+            Look::No => {
+                self.decided = true;
+                let mut out = std::mem::take(&mut self.held);
+                out.extend(pieces);
+                (out, false)
+            }
+        }
+    }
 }
 
 /// Fewer shared tokens than this are not worth a copy of the state.
@@ -432,6 +547,8 @@ impl<B: Backend> Worker<B> {
             reranker: None,
             colbert: None,
             digits: None,
+            embed_instruction: None,
+            vocab: None,
         }
     }
 
@@ -632,6 +749,9 @@ impl<B: Backend> Worker<B> {
     /// ([`Backend::embed`]), cut to `dimensions` when asked (Matryoshka models: the first
     /// components) and normalized to length 1. The prefixes a model wants (EmbeddingGemma's
     /// `task: search result | query: `, Qwen3-Embedding's instruction) are the client's.
+    /// Qwen3-VL-Embedding's instruction is the request's `instruction` (a string; the template's
+    /// default without it), set in the system message of its chat template around each input
+    /// ([`crate::qwen3::vl_prompt`]); another model refuses `instruction`.
     ///
     /// A model that takes media ([`Backend::embed_media_kinds`], EmbeddingGemma 2) takes an input
     /// as an array of the chats' content parts too (see [`embedding_inputs`]): its text parts
@@ -648,8 +768,31 @@ impl<B: Backend> Worker<B> {
                 self.model
             )));
         };
-        let inputs =
+        let mut inputs =
             embedding_inputs(&body["input"], self.engine.embed_media_kinds()).map_err(bad)?;
+        match (&body["instruction"], &self.embed_instruction) {
+            (Value::Null, None) => {}
+            (Value::String(_), None) => {
+                return Err(bad(format!(
+                    "instruction: {} takes no instruction (put it in the input)",
+                    self.model
+                )))
+            }
+            (Value::Null, Some(d)) => inputs
+                .iter_mut()
+                .for_each(|x| x.text = crate::qwen3::vl_prompt(d, &x.text)),
+            (Value::String(i), Some(d)) => {
+                let i = if i.trim().is_empty() {
+                    d.as_str()
+                } else {
+                    i.as_str()
+                };
+                inputs
+                    .iter_mut()
+                    .for_each(|x| x.text = crate::qwen3::vl_prompt(i, &x.text));
+            }
+            (v, _) => return Err(bad(format!("instruction: a string, not {v}"))),
+        }
         let keep = match body["dimensions"].as_u64() {
             None => dim,
             Some(d) if d as usize >= 1 && d as usize <= dim => d as usize,
@@ -926,6 +1069,35 @@ impl<B: Backend> Worker<B> {
         self.snaps[i].tokens = self.history.clone();
         self.snaps[i].used = self.clock;
         Ok(())
+    }
+
+    /// A state that cannot be cut back, brought back inside what it holds: the longest snapshot of
+    /// the current lane that `all` extends (the one taken at the end of the prompt) restored,
+    /// the position it stands for returned; the caller feeds the rest of `all`.
+    fn back_to(&mut self, all: &[u32]) -> Result<usize, String> {
+        self.sync_lane();
+        self.clock += 1;
+        let lane = self.engine.lane();
+        let kv = &self.lanes[lane].kv;
+        let i = self
+            .snaps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.lane == lane && all.starts_with(&s.tokens) && kv.starts_with(&s.tokens)
+            })
+            .max_by_key(|(_, s)| s.tokens.len())
+            .map(|(i, _)| i)
+            .ok_or("no snapshot of the start of the answer")?;
+        self.snaps[i].used = self.clock;
+        let (slot, n) = (self.snaps[i].slot, self.snaps[i].tokens.len());
+        let pos = self.engine.restore(slot)?;
+        if pos != n {
+            return Err(format!(
+                "snapshot {slot} stands for {pos} positions, not {n}"
+            ));
+        }
+        Ok(pos)
     }
 
     /// A state that cannot be cut back: the longest one `ids` extends (at least one token left to
@@ -1487,21 +1659,105 @@ impl<B: Backend> Worker<B> {
             return Ok(());
         }
 
-        let mut sampler = Sampler::new(sampling);
-        let mut parser = self.dialect.parser(&self.tokenizer, tools, &ids);
+        // The tool calls' constraint (herbert_chat::toolcall): the request's `tool_choice`, and
+        // `tool_constraint` (default true) to turn it off. A request without tools is
+        // constrained as `none`: no call, and the start of its answer is neither a thinking
+        // block it did not allow nor one written in letters (an agent's last round, which takes the
+        // tools away, after a tool response: `<think>The user is asking…</think>` in the content, a
+        // Radeon iGPU, 2026-11-14).
+        let choice = if tools.is_some() {
+            ToolChoice::parse(body.get("tool_choice")).map_err(bad)?
+        } else {
+            ToolChoice::None
+        };
+        let syntax = if body["tool_constraint"].as_bool().unwrap_or(true) {
+            self.dialect.call_syntax(&self.template.source)
+        } else {
+            None
+        };
+        if syntax.is_some() && self.vocab.is_none() {
+            let t = Instant::now();
+            self.vocab = Some(Arc::new(Vocab::of(&self.tokenizer)));
+            eprintln!(
+                "[tools] the vocabulary's texts for the constraint of the calls, in {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let vocab = self.vocab.clone();
+        let cons = match (&syntax, &vocab) {
+            (Some(s), Some(v)) => Some(Constraint::new(
+                s.as_ref(),
+                v.as_ref(),
+                tools_of(tools),
+                choice.clone(),
+                thinking,
+                &ids,
+            )),
+            _ => None,
+        };
+        let open = syntax.as_ref().map(|s| s.open());
+        // A call written in text is taken back by cutting the state back to the start of the
+        // answer: a K/V cache cuts itself; a state that cannot (DeltaNet's) goes back to a
+        // snapshot taken here, at the end of the prompt.
+        let by_snapshot = !self.engine.can_truncate() && self.engine.snapshot_slots() > 0;
+        let can_switch = cons.is_some()
+            && (self.engine.can_truncate() || by_snapshot)
+            && choice != ToolChoice::None;
+        // That snapshot, when it is a new one: given up first once the answer is out, so that it
+        // does not push out the snapshots of the prefixes (Ryzen 9 9900X, 2026-11-14: run
+        // starts fed again in full after a constrained answer).
+        let mut answer_snap: Option<Vec<u32>> = None;
+        if can_switch && by_snapshot {
+            let t = Instant::now();
+            let lane = self.engine.lane();
+            if !self
+                .snaps
+                .iter()
+                .any(|s| s.lane == lane && s.tokens == self.history)
+            {
+                answer_snap = Some(self.history.clone());
+            }
+            self.snapshot().map_err(internal)?;
+            eprintln!("[req {id}] tools: the state at the start of the answer kept as a snapshot ({:.1} MiB in {:.1} ms), to take back a call written in text", self.engine.snapshot_bytes() as f64 / (1u64 << 20) as f64, t.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut g = Gen {
+            sampler: Sampler::new(sampling),
+            cons,
+            parser: self.dialect.parser(&self.tokenizer, tools, &ids),
+            produced: Vec::new(),
+            held: Vec::new(),
+            lead_at: 0,
+            decided: false,
+            can_switch,
+            presence,
+            frequency,
+            repeat,
+            seen: Vec::new(),
+            seen_set: Default::default(),
+            ignore_eos: ignore_eos.then(|| (self.dialect.stops.clone(), mask_always)),
+        };
+        // `repetition_penalty`: the prompt's tokens seen first.
+        if repeat != 1.0 {
+            for &t in &ids {
+                if g.seen_set.insert(t) {
+                    g.seen.push(t);
+                }
+            }
+        }
         // Gemma 4 sometimes writes its call as text, without its tokens: read when it ends the turn
         // (herbert-chat's `textcall`), unless the request forbids calls (`tool_choice:
-        // "none"`) or `HERBERT_TEXT_CALLS=0`.
-        if let Some(t) = tools {
-            if body["tool_choice"].as_str() != Some("none")
+        // "none"`) or `HERBERT_TEXT_CALLS=0`. With the constraint, a call written in text
+        // at the start of the answer is taken back as a call before (the switch
+        // below); this reading catches the ones written later, or without the constraint.
+        let text_calls = tools.filter(|_| {
+            body["tool_choice"].as_str() != Some("none")
                 && std::env::var("HERBERT_TEXT_CALLS").map_or(true, |v| v != "0")
-            {
-                parser.recover_text_calls(t);
-            }
+        });
+        if let Some(t) = text_calls {
+            g.parser.recover_text_calls(t);
         }
         let (mut content, mut reasoning, mut calls) =
             (String::new(), String::new(), Vec::<Value>::new());
-        let mut produced: Vec<u32> = Vec::new();
         let mut finish = "stop";
         let mut cancelled = false;
         // `--repetition`: the tokens watched as they are drawn; `repeated` once they go round in
@@ -1521,6 +1777,7 @@ impl<B: Backend> Worker<B> {
             }
         });
         let mut repeated = None;
+        let mut switches = 0usize;
         let room = if max_tokens == 0 {
             cap - ids.len()
         } else {
@@ -1591,106 +1848,160 @@ impl<B: Backend> Worker<B> {
         if n_probs > 0 {
             probs.push(top_candidates(self.engine.logits(), n_probs));
         }
-        // `repetition_penalty`: the tokens seen so far, each once (the prompt's, then the answer's
-        // as they come).
-        let mut seen: Vec<u32> = Vec::new();
-        let mut seen_set = std::collections::HashSet::new();
-        if repeat != 1.0 {
-            for &t in &ids {
-                if seen_set.insert(t) {
-                    seen.push(t);
-                }
-            }
-        }
-        let first = if ignore_eos && (mask_always || stops.contains(&argmax)) {
-            let (a, l) = without_stops(self.engine.logits(), &stops);
-            sampler.pick_with(a, &l, &[], presence, frequency, repeat, &seen)
-        } else {
-            sampler.pick_with(
-                argmax,
-                self.engine.logits(),
-                &[],
-                presence,
-                frequency,
-                repeat,
-                &seen,
-            )
-        };
-        if repeat != 1.0 && seen_set.insert(first) {
-            seen.push(first);
-        }
-        produced.push(first);
+        let first = g.pick(argmax, self.engine.logits());
+        g.produced.push(first);
         if let Some(w) = watch.as_mut() {
             w.push(first);
         }
-        if !stops.contains(&first) {
-            let pieces = parser.push(&tok, first);
-            if !emit(
-                pieces,
-                1,
-                t_gen.elapsed().as_secs_f64(),
-                &mut content,
-                &mut reasoning,
-                &mut calls,
-            ) {
+        let mut ended = stops.contains(&first);
+        let mut switch = false;
+        if !ended {
+            let (pieces, sw) = g.take(&tok, first);
+            switch = sw;
+            if !switch
+                && !emit(
+                    pieces,
+                    1,
+                    t_gen.elapsed().as_secs_f64(),
+                    &mut content,
+                    &mut reasoning,
+                    &mut calls,
+                )
+            {
                 cancelled = true;
             }
-            if !cancelled && room > 1 {
-                let fed = self
-                    .engine
-                    .generate(first, room - 1, &mut |argmax, logits| {
-                        if tx.is_closed() {
-                            cancelled = true;
-                            return None;
-                        }
-                        if n_probs > 0 {
-                            probs.push(top_candidates(logits, n_probs));
-                        }
-                        let recent = &produced[produced.len().saturating_sub(PENALTY_LAST_N)..];
-                        let t = if ignore_eos && (mask_always || stops.contains(&argmax)) {
-                            let (a, l) = without_stops(logits, &stops);
-                            sampler.pick_with(a, &l, recent, presence, frequency, repeat, &seen)
-                        } else {
-                            sampler.pick_with(
-                                argmax, logits, recent, presence, frequency, repeat, &seen,
-                            )
-                        };
-                        if repeat != 1.0 && seen_set.insert(t) {
-                            seen.push(t);
-                        }
-                        produced.push(t);
-                        if stops.contains(&t) {
-                            return None;
-                        }
-                        let pieces = parser.push(&tok, t);
-                        if !emit(
-                            pieces,
-                            produced.len(),
-                            t_gen.elapsed().as_secs_f64(),
-                            &mut content,
-                            &mut reasoning,
-                            &mut calls,
-                        ) {
-                            cancelled = true;
-                            return None;
-                        }
-                        // Going round in circles: this token is the last, sent and kept like the
-                        // others but not fed.
-                        if let Some(r) = watch.as_mut().and_then(|w| w.push(t)) {
-                            repeated = Some(r);
-                            return None;
-                        }
-                        Some(t)
-                    })
+        }
+        // The token a segment starts with, and its index in `produced`: a call written in text is
+        // cut back to the start of the answer, and the generation goes on from the opening
+        // token.
+        let (mut seg_first, mut seg_base) = (first, 0usize);
+        loop {
+            if switch {
+                switch = false;
+                let at = g.lead_at;
+                let keep = ids.len() + at;
+                let mut all = ids.clone();
+                all.extend_from_slice(&g.produced[..at]);
+                let dropped = tok.decode(&g.produced[at..], false).unwrap_or_default();
+                let t_back = Instant::now();
+                let pos = if self.engine.can_truncate() {
+                    self.engine.truncate(keep).map_err(internal)?
+                } else {
+                    self.back_to(&all).map_err(internal)?
+                };
+                self.history.truncate(pos);
+                if pos < keep {
+                    Self::feed(
+                        &mut self.engine,
+                        &all,
+                        pos,
+                        keep,
+                        &spans,
+                        &images,
+                        budget,
+                        &recordings,
+                        &mut || false,
+                    )
                     .map_err(internal)?;
-                self.history.extend_from_slice(&produced[..fed]);
-                if !cancelled && !stops.contains(produced.last().unwrap_or(&0)) {
-                    finish = "length";
                 }
-            } else if room <= 1 {
+                self.history = all.clone();
+                g.produced.truncate(at);
+                probs.truncate(at);
+                let open = open.expect("a switch has a syntax");
+                g.parser = self.dialect.parser(&self.tokenizer, tools, &all);
+                if let Some(t) = text_calls {
+                    g.parser.recover_text_calls(t);
+                }
+                let _ = g.parser.push(&tok, open);
+                if let Some(c) = g.cons.as_mut() {
+                    c.switch_to_call();
+                }
+                g.held.clear();
+                g.decided = true;
+                g.produced.push(open);
+                // The forced opening seen by `--repetition` (which leaves a call's tokens out from
+                // it on) and by `repetition_penalty`, as a drawn one would be.
+                if let Some(w) = watch.as_mut() {
+                    w.push(open);
+                }
+                if g.repeat != 1.0 && g.seen_set.insert(open) {
+                    g.seen.push(open);
+                }
+                if n_probs > 0 {
+                    probs.push(json!({ "forced": "the opening of a call, in place of a call written in text" }));
+                }
+                (seg_first, seg_base) = (open, at);
+                switches += 1;
+                eprintln!("[req {id}] tools: a call written in text ({dropped:?}) taken back, the call opened from token {at} of the answer (state back to {pos} of {keep} positions, {} fed again, {:.1} ms)", keep - pos, t_back.elapsed().as_secs_f64() * 1e3);
+            }
+            if ended || cancelled {
+                break;
+            }
+            let steps = room.saturating_sub(g.produced.len());
+            if steps == 0 {
                 finish = "length";
+                break;
+            }
+            let fed = self
+                .engine
+                .generate(seg_first, steps, &mut |argmax, logits| {
+                    if tx.is_closed() {
+                        cancelled = true;
+                        return None;
+                    }
+                    if n_probs > 0 {
+                        probs.push(top_candidates(logits, n_probs));
+                    }
+                    let t = g.pick(argmax, logits);
+                    g.produced.push(t);
+                    if stops.contains(&t) {
+                        ended = true;
+                        return None;
+                    }
+                    let (pieces, sw) = g.take(&tok, t);
+                    if sw {
+                        switch = true;
+                        return None;
+                    }
+                    if !emit(
+                        pieces,
+                        g.produced.len(),
+                        t_gen.elapsed().as_secs_f64(),
+                        &mut content,
+                        &mut reasoning,
+                        &mut calls,
+                    ) {
+                        cancelled = true;
+                        return None;
+                    }
+                    // Going round in circles: this token is the last, sent and kept like the others
+                    // but not fed.
+                    if let Some(r) = watch.as_mut().and_then(|w| w.push(t)) {
+                        repeated = Some(r);
+                        ended = true;
+                        return None;
+                    }
+                    Some(t)
+                })
+                .map_err(internal)?;
+            self.history
+                .extend_from_slice(&g.produced[seg_base..seg_base + fed]);
+            if !switch && !ended && !cancelled {
+                finish = "length";
+                break;
             }
         }
+        let produced = std::mem::take(&mut g.produced);
+        let held = std::mem::take(&mut g.held);
+        emit(
+            held,
+            produced.len(),
+            t_gen.elapsed().as_secs_f64(),
+            &mut content,
+            &mut reasoning,
+            &mut calls,
+        );
+        let mut parser = g.parser;
         let mut tail = parser.finish(&tok);
         if finish != "stop" || cancelled {
             // A turn cut short is not read as a call: its text goes out as written.
@@ -1805,14 +2116,20 @@ impl<B: Backend> Worker<B> {
             &serde_json::to_vec_pretty(&answer).unwrap_or_default(),
         );
         eprintln!(
-            "[req {id}] {finish}: prompt {prompt_n} tokens in {prompt_s:.2} s ({:.1} tok/s), {predicted_n} generated in {gen_s:.2} s ({:.2} tok/s), {} tool calls, content {} chars, reasoning {} chars · cache now {} tokens",
+            "[req {id}] {finish}: prompt {prompt_n} tokens in {prompt_s:.2} s ({:.1} tok/s), {predicted_n} generated in {gen_s:.2} s ({:.2} tok/s), {} tool calls ({}), content {} chars, reasoning {} chars · cache now {} tokens",
             prompt_n as f64 / prompt_s.max(1e-9),
             predicted_n as f64 / gen_s.max(1e-9),
             calls.len(),
+            if syntax.is_some() { format!("constrained, tool_choice {choice:?}, {switches} written in text taken back") } else { "unconstrained".to_string() },
             content.len(),
             reasoning.len(),
             self.history.len()
         );
+        if let Some(t) = answer_snap {
+            if let Some(s) = self.snaps.iter_mut().find(|s| s.tokens == t) {
+                s.used = 0;
+            }
+        }
         if !self.engine.can_truncate() {
             if let Err(e) = self.snapshot() {
                 eprintln!("[req {id}] snapshot after the answer: {e}");

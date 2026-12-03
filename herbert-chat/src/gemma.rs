@@ -14,6 +14,8 @@ pub const CHANNEL_OPEN: u32 = 100;
 pub const CHANNEL_CLOSE: u32 = 101;
 pub const TOOL_CALL_OPEN: u32 = 48;
 pub const TOOL_CALL_CLOSE: u32 = 49;
+/// `<|"|>`, the quote of a string in a call.
+pub const STRING_QUOTE: u32 = 52;
 /// After a tool call the model opens the response the harness must write: the end of its turn.
 pub const TOOL_RESPONSE_OPEN: u32 = 50;
 

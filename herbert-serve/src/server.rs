@@ -257,8 +257,10 @@ pub fn loaded<B: Backend>(
         model.clone(),
         wo,
     );
-    if let crate::qwen3::Head::Reranker(r) = crate::qwen3::head(dir)? {
-        worker.reranker = Some(r);
+    match crate::qwen3::head(dir)? {
+        crate::qwen3::Head::Reranker(r) => worker.reranker = Some(r),
+        crate::qwen3::Head::Embedding { instruction, .. } => worker.embed_instruction = instruction,
+        crate::qwen3::Head::Lm => {}
     }
     worker.colbert = crate::colbert::ColBert::from_dir(dir, &tokenizer)?;
     Ok(Loaded {

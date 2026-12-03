@@ -254,6 +254,31 @@ impl Dialect {
         }
     }
 
+    /// The grammar of a call ([`crate::toolcall`]): Gemma 4's, Qwen's (XML or JSON: Qwen3.5 and
+    /// 3.6, Qwen3, Qwen2.5, SmolLM3, LFM3); `None` for the families that have none yet (LFM2's
+    /// Python list, Ministral's, Granite's). Qwen's form is the one the chat template
+    /// (`template`, its source) writes: XML when it writes `<function=`, JSON otherwise.
+    pub fn call_syntax(&self, template: &str) -> Option<Box<dyn crate::toolcall::CallSyntax>> {
+        match (self.family, self.markers) {
+            (Family::Gemma, _) => Some(Box::new(crate::toolcall::GemmaSyntax)),
+            (Family::Qwen | Family::Qwen2 | Family::Smol | Family::Lfm3, Some(m)) => {
+                let think = (m.think_open != u32::MAX).then_some((m.think_open, m.think_close));
+                let form = if template.contains("<function=") {
+                    crate::toolcall::QwenForm::Xml
+                } else {
+                    crate::toolcall::QwenForm::Json
+                };
+                Some(Box::new(crate::toolcall::QwenSyntax {
+                    open: m.call_open,
+                    close: m.call_close,
+                    think,
+                    form,
+                }))
+            }
+            _ => None,
+        }
+    }
+
     /// For the logs.
     pub fn describe(&self) -> String {
         match &self.markers {

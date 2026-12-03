@@ -8,6 +8,7 @@
 //! | `textcall` | a tool call Gemma 4 wrote as text, without its tokens, recovered when it ends the turn |
 //! | `qwen`     | the same for the other families (Qwen3.5's markers, or each family's own) |
 //! | `detok`    | the streaming detokenization |
+//! | `toolcall` | the request's tools as a grammar over the logits: a call well formed, opened when required, not written in text |
 //! | `sampler`  | temperature, top-k, top-p, min-p, the penalties |
 //! | `half16`   | the engine's 16-bit format (bf16, or f16 with `f16`), the logits' |
 //! | `progress` | how far a load has gone, for a server that answers while its model loads |
@@ -24,6 +25,7 @@ pub mod qwen;
 pub mod sampler;
 pub mod template;
 pub mod textcall;
+pub mod toolcall;
 
 /// The model files the tests that need one read: under `$HERBERT_MODELS` (default `~/models`), the
 /// first of `candidates` (folders relative to it) that holds `file`. Those tests are `#[ignore]`d
