@@ -1423,6 +1423,16 @@ impl<B: Backend> Worker<B> {
 
         let mut sampler = Sampler::new(sampling);
         let mut parser = self.dialect.parser(&self.tokenizer, tools, &ids);
+        // Gemma 4 sometimes writes its call as text, without its tokens: read when it ends the turn
+        // (herbert-chat's `textcall`), unless the request forbids calls (`tool_choice:
+        // "none"`) or `HERBERT_TEXT_CALLS=0`.
+        if let Some(t) = tools {
+            if body["tool_choice"].as_str() != Some("none")
+                && std::env::var("HERBERT_TEXT_CALLS").map_or(true, |v| v != "0")
+            {
+                parser.recover_text_calls(t);
+            }
+        }
         let (mut content, mut reasoning, mut calls) =
             (String::new(), String::new(), Vec::<Value>::new());
         let mut produced: Vec<u32> = Vec::new();
@@ -1456,6 +1466,24 @@ impl<B: Backend> Worker<B> {
                     }
                     Piece::ToolCall { name, arguments } => {
                         let call = json!({ "id": format!("call_{id}_{}", calls.len()), "type": "function", "function": { "name": name, "arguments": arguments } });
+                        let mut d = call.clone();
+                        d["index"] = json!(calls.len());
+                        calls.push(call);
+                        json!({ "tool_calls": [d] })
+                    }
+                    // Marked for the client: an id that starts with `call_recovered_` (kept by a
+                    // client that rebuilds the answer from the stream) and
+                    // `recovered_from_text: true`; `finish_reason` stays `tool_calls`.
+                    Piece::RecoveredCall {
+                        name,
+                        arguments,
+                        text,
+                    } => {
+                        eprintln!(
+                            "[req {id}] tool call recovered from text: {} → {name} {arguments}",
+                            text.trim()
+                        );
+                        let call = json!({ "id": format!("call_recovered_{id}_{}", calls.len()), "type": "function", "function": { "name": name, "arguments": arguments }, "recovered_from_text": true });
                         let mut d = call.clone();
                         d["index"] = json!(calls.len());
                         calls.push(call);
@@ -1544,7 +1572,15 @@ impl<B: Backend> Worker<B> {
                 finish = "length";
             }
         }
-        let tail = parser.finish(&tok);
+        let mut tail = parser.finish(&tok);
+        if finish != "stop" || cancelled {
+            // A turn cut short is not read as a call: its text goes out as written.
+            for p in &mut tail {
+                if let Piece::RecoveredCall { text, .. } = p {
+                    *p = Piece::Content(std::mem::take(text));
+                }
+            }
+        }
         emit(
             tail,
             produced.len(),

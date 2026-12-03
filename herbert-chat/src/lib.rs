@@ -5,6 +5,7 @@
 //! | `family`   | Gemma 4, Qwen3.5/Qwen3, Qwen2.5, Granite, Ministral 3, LFM2, LFM3, SmolLM3: the tokens that end a turn, the parser of the answer, the thinking default |
 //! | `template` | the checkpoint's own chat template (jinja), as llama-server renders it |
 //! | `gemma`    | Gemma 4's answer split into content, thinking and tool calls |
+//! | `textcall` | a tool call Gemma 4 wrote as text, without its tokens, recovered when it ends the turn |
 //! | `qwen`     | the same for the other families (Qwen3.5's markers, or each family's own) |
 //! | `detok`    | the streaming detokenization |
 //! | `sampler`  | temperature, top-k, top-p, min-p, the penalties |
@@ -21,6 +22,7 @@ pub mod progress;
 pub mod qwen;
 pub mod sampler;
 pub mod template;
+pub mod textcall;
 
 /// The model files the tests that need one read: under `$HERBERT_MODELS` (default `~/models`), the
 /// first of `candidates` (folders relative to it) that holds `file`. Those tests are `#[ignore]`d
@@ -53,5 +55,15 @@ pub use template::Template;
 pub enum Piece {
     Content(String),
     Reasoning(String),
-    ToolCall { name: String, arguments: String },
+    ToolCall {
+        name: String,
+        arguments: String,
+    },
+    /// A call the model wrote as text instead of emitting it with its tokens (`textcall`), read at
+    /// the end of the turn: `text` is what it wrote, held back from the content.
+    RecoveredCall {
+        name: String,
+        arguments: String,
+        text: String,
+    },
 }

@@ -6,6 +6,7 @@
 //! ids, the text of each part decoded as it streams.
 
 use crate::detok::DetokenizationFlow;
+use crate::textcall::{Outcome, TextCalls};
 use serde_json::{Map, Number, Value};
 use tokenizers::Tokenizer;
 
@@ -33,6 +34,9 @@ pub struct OutputParser {
     reasoning: DetokenizationFlow,
     header: Vec<u32>,
     call: Vec<u32>,
+    /// On when asked (`recover_text_calls`) and no call came with its tokens: the guard on the
+    /// content.
+    text_calls: Option<TextCalls>,
 }
 
 impl Default for OutputParser {
@@ -43,6 +47,7 @@ impl Default for OutputParser {
             reasoning: DetokenizationFlow::fresh(),
             header: Vec::new(),
             call: Vec::new(),
+            text_calls: None,
         }
     }
 }
@@ -69,6 +74,45 @@ impl OutputParser {
         parser
     }
 
+    /// A call written as text that ends the turn, to a tool of `tools` (the request's), becomes a
+    /// call (`textcall`).
+    pub fn recover_text_calls(&mut self, tools: &Value) {
+        self.text_calls = TextCalls::new(tools);
+    }
+
+    /// The pieces through the guard: content held while it can be a call written as text, released
+    /// before anything else.
+    fn guard(&mut self, pieces: Vec<Piece>) -> Vec<Piece> {
+        let Some(g) = self.text_calls.as_mut() else {
+            return pieces;
+        };
+        let mut out = Vec::with_capacity(pieces.len());
+        let mut real_call = false;
+        for p in pieces {
+            match p {
+                Piece::Content(s) => {
+                    let s = g.feed(&s);
+                    if !s.is_empty() {
+                        out.push(Piece::Content(s));
+                    }
+                }
+                other => {
+                    let held = g.release();
+                    if !held.is_empty() {
+                        out.push(Piece::Content(held));
+                    }
+                    real_call |= matches!(other, Piece::ToolCall { .. });
+                    out.push(other);
+                }
+            }
+        }
+        if real_call {
+            // A call with its tokens: nothing is recovered from text in this turn.
+            self.text_calls = None;
+        }
+        out
+    }
+
     fn flush(&mut self, tok: &Tokenizer, out: &mut Vec<Piece>) {
         let c = self.content.balance(tok);
         if !c.is_empty() {
@@ -82,6 +126,11 @@ impl OutputParser {
 
     /// One generated token; what it adds to the answer.
     pub fn push(&mut self, tok: &Tokenizer, id: u32) -> Vec<Piece> {
+        let out = self.split(tok, id);
+        self.guard(out)
+    }
+
+    fn split(&mut self, tok: &Tokenizer, id: u32) -> Vec<Piece> {
         let mut out = Vec::new();
         match (self.state, id) {
             (State::Content | State::Reasoning, CHANNEL_OPEN) => {
@@ -146,6 +195,22 @@ impl OutputParser {
                 "<|tool_call>{}",
                 tok.decode(&self.call, false).unwrap_or_default()
             )));
+        }
+        let mut out = self.guard(out);
+        if let Some(mut g) = self.text_calls.take() {
+            match g.finish() {
+                Outcome::Nothing => {}
+                Outcome::Content(s) => out.push(Piece::Content(s)),
+                Outcome::Call {
+                    name,
+                    arguments,
+                    text,
+                } => out.push(Piece::RecoveredCall {
+                    name,
+                    arguments: arguments.to_string(),
+                    text,
+                }),
+            }
         }
         out
     }
@@ -301,6 +366,123 @@ mod tests {
             ))
         );
         assert_eq!(parse_call("call:f{x:<|\"|>unterminated}"), None);
+    }
+
+    /// The answer to `text` (tokenized, special tokens read) through the parser, with the guard on
+    /// `tools` or without.
+    fn answer(tok: &Tokenizer, text: &str, tools: Option<&Value>) -> Vec<Piece> {
+        let mut parser = OutputParser::after_prompt(
+            tok,
+            &tok.encode("<|turn>model\n", false)
+                .unwrap()
+                .get_ids()
+                .to_vec(),
+        );
+        if let Some(t) = tools {
+            parser.recover_text_calls(t);
+        }
+        let mut pieces = Vec::new();
+        for id in tok.encode(text, false).unwrap().get_ids() {
+            pieces.extend(parser.push(tok, *id));
+        }
+        pieces.extend(parser.finish(tok));
+        pieces
+    }
+
+    fn joined(pieces: &[Piece]) -> (String, String, Vec<(String, String)>, Vec<(String, String)>) {
+        let (mut c, mut r, mut calls, mut rec) =
+            (String::new(), String::new(), Vec::new(), Vec::new());
+        for p in pieces {
+            match p {
+                Piece::Content(s) => c.push_str(s),
+                Piece::Reasoning(s) => r.push_str(s),
+                Piece::ToolCall { name, arguments } => {
+                    calls.push((name.clone(), arguments.clone()))
+                }
+                Piece::RecoveredCall {
+                    name, arguments, ..
+                } => rec.push((name.clone(), arguments.clone())),
+            }
+        }
+        (c, r, calls, rec)
+    }
+
+    /// Needs the E2B tokenizer; skipped without it. Calls written as text, through the real tokens.
+    #[test]
+    fn a_call_written_as_text_that_ends_the_turn_is_recovered() {
+        let path = std::path::Path::new(&std::env::var("HOME").unwrap_or_default())
+            .join("models/gemma-4-E2B-it-qat-q4_0-unquantized/tokenizer.json");
+        let Ok(tok) = Tokenizer::from_file(&path) else {
+            return;
+        };
+        let tools = json!([{"type": "function", "function": {"name": "search_documents", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}}, "required": ["query"]}}}]);
+        let seen = [
+            (
+                "search_documents(query=\"jours de congés pour deuil\", top_k=3)\n",
+                "",
+                json!({"query": "jours de congés pour deuil", "top_k": 3}),
+            ),
+            (
+                "search_documents{query:préavis période d'essai}",
+                "",
+                json!({"query": "préavis période d'essai"}),
+            ),
+            (
+                "Je vais chercher.\n\nsearch_documents{query:congés déplacement}",
+                "Je vais chercher.\n\n",
+                json!({"query": "congés déplacement"}),
+            ),
+        ];
+        for (text, prose, args) in seen {
+            let (c, r, calls, rec) = joined(&answer(&tok, text, Some(&tools)));
+            assert_eq!(
+                (c.as_str(), r.as_str(), calls.len()),
+                (prose, "", 0),
+                "{text}"
+            );
+            assert_eq!(
+                rec,
+                vec![("search_documents".to_string(), args.to_string())],
+                "{text}"
+            );
+            // Without the guard: the text, as before.
+            assert_eq!(joined(&answer(&tok, text, None)).0, text);
+        }
+    }
+
+    /// Needs the E2B tokenizer; skipped without it. What is not a call written as text gives what
+    /// it gave before.
+    #[test]
+    fn the_guard_changes_nothing_else() {
+        let path = std::path::Path::new(&std::env::var("HOME").unwrap_or_default())
+            .join("models/gemma-4-E2B-it-qat-q4_0-unquantized/tokenizer.json");
+        let Ok(tok) = Tokenizer::from_file(&path) else {
+            return;
+        };
+        let tools = json!([{"type": "function", "function": {"name": "search_documents", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}, {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]);
+        for text in [
+            "Selon l'article 29, trois jours.\n\n- [article-29.docx](article-29.docx)",
+            "<|channel>thought\nsearch_documents{query:x}<channel|>La réponse.",
+            "<|tool_call>call:search_documents{query:<|\"|>congés<|\"|>}<tool_call|>",
+            "Je cherche.\n<|tool_call>call:read_file{path:<|\"|>a.txt<|\"|>}<tool_call|>",
+            "search_documents{query:a}\n<|tool_call>call:read_file{path:<|\"|>a.txt<|\"|>}<tool_call|>",
+            "Voici l'appel : search_documents(query=\"x\") puis la suite.",
+            "search_documents(query=\"x\")\nEt une phrase après.",
+            "web_search(query=\"x\")",
+            "<|tool_call>call:broken{x:<|\"|>a",
+            "read_file est l'outil qui lit.\nsearch",
+        ] {
+            let with = answer(&tok, text, Some(&tools));
+            let without = answer(&tok, text, None);
+            assert_eq!(joined(&with), joined(&without), "{text}");
+            assert!(joined(&with).3.is_empty(), "{text}");
+        }
+        // A call with its tokens after a text call: the text stays content, the real call goes out.
+        let (c, _, calls, rec) = joined(&answer(&tok, "search_documents{query:a}\n<|tool_call>call:read_file{path:<|\"|>a.txt<|\"|>}<tool_call|>", Some(&tools)));
+        assert_eq!(
+            (c.as_str(), calls.len(), rec.len()),
+            ("search_documents{query:a}\n", 1, 0)
+        );
     }
 
     /// Needs Gemma 4's tokenizer ([`crate::test_model_file`]).

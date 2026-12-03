@@ -271,6 +271,14 @@ impl Parser {
         }
     }
 
+    /// A call written as text that ends the turn becomes a call (`textcall`): Gemma 4 only, the
+    /// family that writes them.
+    pub fn recover_text_calls(&mut self, tools: &Value) {
+        if let Parser::Gemma(p) = self {
+            p.recover_text_calls(tools);
+        }
+    }
+
     /// The end of the answer: what is still held.
     pub fn finish(&mut self, tokenizer: &Tokenizer) -> Vec<Piece> {
         match self {
