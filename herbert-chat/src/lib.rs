@@ -17,6 +17,7 @@ pub mod error;
 pub mod family;
 pub mod gemma;
 pub mod half16;
+pub mod lfm3_image;
 pub mod media;
 pub mod progress;
 pub mod qwen;
