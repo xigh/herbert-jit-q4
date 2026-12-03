@@ -238,6 +238,22 @@ impl Dialect {
         })
     }
 
+    /// The tokens that open and close a tool call (Gemma's `<|tool_call>` and `<tool_call|>`,
+    /// Qwen's and LFM's `<tool_call>` and `</tool_call>`), when the family has both: the
+    /// repetition rule does not look inside a call (a loop inside one call's arguments is then
+    /// the `max_tokens` cap's to bound).
+    pub fn call_markers(&self) -> Option<(u32, u32)> {
+        match &self.markers {
+            None => Some((crate::gemma::TOOL_CALL_OPEN, crate::gemma::TOOL_CALL_CLOSE)),
+            // Mistral's call has no closing token: left out, the watch would never resume after the
+            // first call.
+            Some(m) if m.call_open != u32::MAX && m.call_close != u32::MAX => {
+                Some((m.call_open, m.call_close))
+            }
+            Some(_) => None,
+        }
+    }
+
     /// For the logs.
     pub fn describe(&self) -> String {
         match &self.markers {

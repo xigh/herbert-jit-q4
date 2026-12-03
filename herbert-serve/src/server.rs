@@ -16,6 +16,7 @@
 
 use crate::backend::Backend;
 use crate::prefix::{fnv64, PrefixCache};
+use crate::repetition::RepetitionGuard;
 use crate::worker::{error_body, Job, Out, Worker, WorkerOptions};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -60,10 +61,14 @@ pub struct ServeOptions {
     pub presence_penalty: f32,
     /// `--api-key-file F`: the key, F's first line (F readable by its owner only). Never printed.
     pub api_key: Option<String>,
+    /// `--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]`: the generation that goes round in
+    /// circles stopped, `finish_reason` « repetition » (default on,
+    /// [`RepetitionGuard::default`]).
+    pub repetition: Option<RepetitionGuard>,
 }
 
 /// The usage of the options of [`ServeOptions`], for an engine's usage line.
-pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--presence-penalty P] [--api-key-file F]";
+pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--presence-penalty P] [--api-key-file F] [--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]]";
 
 /// A model on the device, ready to serve: its worker (run on the thread that loaded it), its
 /// template, tokenizer and `/props`.
@@ -197,7 +202,7 @@ pub fn loaded<B: Backend>(
         "model_alias": model,
         "model_state": "ready",
         "total_slots": 1,
-        "default_generation_settings": { "n_ctx": n_ctx, "params": { "temperature": 0.8, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "presence_penalty": o.presence_penalty, "frequency_penalty": 0.0 } },
+        "default_generation_settings": { "n_ctx": n_ctx, "params": { "temperature": 0.8, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "presence_penalty": o.presence_penalty, "frequency_penalty": 0.0, "repetition_stop": o.repetition.map(|g| g.to_string()) } },
         "chat_template": template.source,
         "bos_token": bos,
         "eos_token": eos,
@@ -211,6 +216,7 @@ pub fn loaded<B: Backend>(
         keep_warm: o.keep_warm,
         prefix,
         presence_default: o.presence_penalty,
+        repetition: o.repetition,
         fingerprint,
     };
     let mut worker = Worker::new(
@@ -283,6 +289,7 @@ fn start<L: Loader>(
         side_slot: 0,
         presence_penalty: 0.0,
         api_key: None,
+        repetition: Some(RepetitionGuard::default()),
     };
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -307,6 +314,7 @@ fn start<L: Loader>(
                 o.presence_penalty = value()?.parse().map_err(|e| format!("{flag}: {e}"))?
             }
             "--api-key-file" => o.api_key = Some(read_key(&value()?)?),
+            "--repetition" => o.repetition = RepetitionGuard::parse(&value()?)?,
             other => {
                 if !engine_flag(other, &mut value)? {
                     return Err(format!("unknown option {other}"));

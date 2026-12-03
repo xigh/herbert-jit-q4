@@ -1,0 +1,45 @@
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-2.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-7.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-14.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-15.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-16.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-30.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-31.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-50.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-60.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-61.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-68.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-72.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-74.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-75.docx"}}
+</tool_call>
+<tool_call>
+{"name": "read_document", "arguments": {"path": "article-76.docx"}}
+</tool_call>

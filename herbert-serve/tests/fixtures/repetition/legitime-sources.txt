@@ -1,0 +1,13 @@
+Sources :
+- [article-14.docx, section 0 « Article 14 : Préavis pendant la période d'essai »](article-14.docx) (récupéré via search_documents)
+- [article-15.docx, section 0 « Article 15 : Préavis en dehors de la période d'essai »](article-15.docx) (récupéré via search_documents)
+- [article-16.docx, section 0 « Article 16 : Absence pour recherche d'emploi pendant la période de préavis »](article-16.docx) (récupéré via search_documents)
+- [article-7.docx, section 0 « Article 7 : Période d'essai »](article-7.docx) (récupéré via search_documents)
+- [article-68.docx, section 0 « Article 68 : Période d'essai »](article-68.docx) (récupéré via search_documents)
+- [article-19.docx, section 0 « Article 19 : Indemnité de licenciement »](article-19.docx) (récupéré via search_documents)
+- [article-20.docx, section 0 « Article 20 : Calcul de l'indemnité de licenciement »](article-20.docx) (récupéré via search_documents)
+- [article-21.docx, section 0 « Article 21 : Retraite »](article-21.docx) (récupéré via search_documents)
+- [article-22.docx, section 0 « Article 22 : Départ à la retraite »](article-22.docx) (récupéré via search_documents)
+- [article-23.docx, section 0 « Article 23 : Mise à la retraite »](article-23.docx) (récupéré via search_documents)
+- [article-30.docx, section 0 « Article 30 : Congés sans solde »](article-30.docx) (récupéré via search_documents)
+- [article-31.docx, section 0 « Article 31 : Prime de vacances »](article-31.docx) (récupéré via search_documents)

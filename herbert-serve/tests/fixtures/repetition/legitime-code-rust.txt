@@ -1,0 +1,113 @@
+```rust
+#[derive(Debug, Default)]
+pub struct Options {
+    pub host: String,
+    pub port: u16,
+    pub ctx: usize,
+    pub alias: String,
+    pub log_dir: PathBuf,
+    pub prefix_dir: PathBuf,
+    pub prefix_files: usize,
+    pub keep_warm: u64,
+    pub side_slot: usize,
+    pub presence_penalty: f32,
+    pub repetition: String,
+    pub device: i32,
+    pub capacity: usize,
+    pub threads: usize,
+    pub seed: u64,
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--host" => o.host = value()?,
+            "--port" => o.port = value()?.parse().map_err(|e| format!("--port: {e}"))?,
+            "--ctx" => o.ctx = value()?.parse().map_err(|e| format!("--ctx: {e}"))?,
+            "--alias" => o.alias = value()?,
+            "--log-dir" => o.log_dir = PathBuf::from(value()?),
+            "--prefix-dir" => o.prefix_dir = PathBuf::from(value()?),
+            "--prefix-files" => o.prefix_files = value()?.parse().map_err(|e| format!("--prefix-files: {e}"))?,
+            "--keep-warm" => o.keep_warm = value()?.parse().map_err(|e| format!("--keep-warm: {e}"))?,
+            "--side-slot" => o.side_slot = value()?.parse().map_err(|e| format!("--side-slot: {e}"))?,
+            "--presence-penalty" => o.presence_penalty = value()?.parse().map_err(|e| format!("--presence-penalty: {e}"))?,
+            "--repetition" => o.repetition = value()?,
+            "--device" => o.device = value()?.parse().map_err(|e| format!("--device: {e}"))?,
+            "--capacity" => o.capacity = value()?.parse().map_err(|e| format!("--capacity: {e}"))?,
+            "--threads" => o.threads = value()?.parse().map_err(|e| format!("--threads: {e}"))?,
+            "--seed" => o.seed = value()?.parse().map_err(|e| format!("--seed: {e}"))?,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_host() {
+        let o = parse(&["--host".into(), "x".to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.host), format!("{:?}", "x"));
+    }
+
+    #[test]
+    fn parses_port() {
+        let o = parse(&["--port".into(), 8080.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.port), format!("{:?}", 8080));
+    }
+
+    #[test]
+    fn parses_ctx() {
+        let o = parse(&["--ctx".into(), 4.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.ctx), format!("{:?}", 4));
+    }
+
+    #[test]
+    fn parses_alias() {
+        let o = parse(&["--alias".into(), "x".to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.alias), format!("{:?}", "x"));
+    }
+
+    #[test]
+    fn parses_log_dir() {
+        let o = parse(&["--log-dir".into(), "/tmp/x".to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.log_dir), format!("{:?}", "/tmp/x"));
+    }
+
+    #[test]
+    fn parses_prefix_dir() {
+        let o = parse(&["--prefix-dir".into(), "/tmp/x".to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.prefix_dir), format!("{:?}", "/tmp/x"));
+    }
+
+    #[test]
+    fn parses_prefix_files() {
+        let o = parse(&["--prefix-files".into(), 4.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.prefix_files), format!("{:?}", 4));
+    }
+
+    #[test]
+    fn parses_keep_warm() {
+        let o = parse(&["--keep-warm".into(), 60.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.keep_warm), format!("{:?}", 60));
+    }
+
+    #[test]
+    fn parses_side_slot() {
+        let o = parse(&["--side-slot".into(), 4.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.side_slot), format!("{:?}", 4));
+    }
+
+    #[test]
+    fn parses_presence_penalty() {
+        let o = parse(&["--presence-penalty".into(), 1.5.to_string()]).unwrap();
+        assert_eq!(format!("{:?}", o.presence_penalty), format!("{:?}", 1.5));
+    }
+
+}
+```

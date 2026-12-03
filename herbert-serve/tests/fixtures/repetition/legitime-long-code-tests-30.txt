@@ -1,0 +1,180 @@
+#[test]
+fn parses_field_0() {
+    let o = parse(&["--field-0".into(), "0".to_string()]).unwrap();
+    assert_eq!(o.field_0, 0);
+}
+
+#[test]
+fn parses_field_1() {
+    let o = parse(&["--field-1".into(), "7".to_string()]).unwrap();
+    assert_eq!(o.field_1, 7);
+}
+
+#[test]
+fn parses_field_2() {
+    let o = parse(&["--field-2".into(), "14".to_string()]).unwrap();
+    assert_eq!(o.field_2, 14);
+}
+
+#[test]
+fn parses_field_3() {
+    let o = parse(&["--field-3".into(), "21".to_string()]).unwrap();
+    assert_eq!(o.field_3, 21);
+}
+
+#[test]
+fn parses_field_4() {
+    let o = parse(&["--field-4".into(), "28".to_string()]).unwrap();
+    assert_eq!(o.field_4, 28);
+}
+
+#[test]
+fn parses_field_5() {
+    let o = parse(&["--field-5".into(), "35".to_string()]).unwrap();
+    assert_eq!(o.field_5, 35);
+}
+
+#[test]
+fn parses_field_6() {
+    let o = parse(&["--field-6".into(), "42".to_string()]).unwrap();
+    assert_eq!(o.field_6, 42);
+}
+
+#[test]
+fn parses_field_7() {
+    let o = parse(&["--field-7".into(), "49".to_string()]).unwrap();
+    assert_eq!(o.field_7, 49);
+}
+
+#[test]
+fn parses_field_8() {
+    let o = parse(&["--field-8".into(), "56".to_string()]).unwrap();
+    assert_eq!(o.field_8, 56);
+}
+
+#[test]
+fn parses_field_9() {
+    let o = parse(&["--field-9".into(), "63".to_string()]).unwrap();
+    assert_eq!(o.field_9, 63);
+}
+
+#[test]
+fn parses_field_10() {
+    let o = parse(&["--field-10".into(), "70".to_string()]).unwrap();
+    assert_eq!(o.field_10, 70);
+}
+
+#[test]
+fn parses_field_11() {
+    let o = parse(&["--field-11".into(), "77".to_string()]).unwrap();
+    assert_eq!(o.field_11, 77);
+}
+
+#[test]
+fn parses_field_12() {
+    let o = parse(&["--field-12".into(), "84".to_string()]).unwrap();
+    assert_eq!(o.field_12, 84);
+}
+
+#[test]
+fn parses_field_13() {
+    let o = parse(&["--field-13".into(), "91".to_string()]).unwrap();
+    assert_eq!(o.field_13, 91);
+}
+
+#[test]
+fn parses_field_14() {
+    let o = parse(&["--field-14".into(), "98".to_string()]).unwrap();
+    assert_eq!(o.field_14, 98);
+}
+
+#[test]
+fn parses_field_15() {
+    let o = parse(&["--field-15".into(), "105".to_string()]).unwrap();
+    assert_eq!(o.field_15, 105);
+}
+
+#[test]
+fn parses_field_16() {
+    let o = parse(&["--field-16".into(), "112".to_string()]).unwrap();
+    assert_eq!(o.field_16, 112);
+}
+
+#[test]
+fn parses_field_17() {
+    let o = parse(&["--field-17".into(), "119".to_string()]).unwrap();
+    assert_eq!(o.field_17, 119);
+}
+
+#[test]
+fn parses_field_18() {
+    let o = parse(&["--field-18".into(), "126".to_string()]).unwrap();
+    assert_eq!(o.field_18, 126);
+}
+
+#[test]
+fn parses_field_19() {
+    let o = parse(&["--field-19".into(), "133".to_string()]).unwrap();
+    assert_eq!(o.field_19, 133);
+}
+
+#[test]
+fn parses_field_20() {
+    let o = parse(&["--field-20".into(), "140".to_string()]).unwrap();
+    assert_eq!(o.field_20, 140);
+}
+
+#[test]
+fn parses_field_21() {
+    let o = parse(&["--field-21".into(), "147".to_string()]).unwrap();
+    assert_eq!(o.field_21, 147);
+}
+
+#[test]
+fn parses_field_22() {
+    let o = parse(&["--field-22".into(), "154".to_string()]).unwrap();
+    assert_eq!(o.field_22, 154);
+}
+
+#[test]
+fn parses_field_23() {
+    let o = parse(&["--field-23".into(), "161".to_string()]).unwrap();
+    assert_eq!(o.field_23, 161);
+}
+
+#[test]
+fn parses_field_24() {
+    let o = parse(&["--field-24".into(), "168".to_string()]).unwrap();
+    assert_eq!(o.field_24, 168);
+}
+
+#[test]
+fn parses_field_25() {
+    let o = parse(&["--field-25".into(), "175".to_string()]).unwrap();
+    assert_eq!(o.field_25, 175);
+}
+
+#[test]
+fn parses_field_26() {
+    let o = parse(&["--field-26".into(), "182".to_string()]).unwrap();
+    assert_eq!(o.field_26, 182);
+}
+
+#[test]
+fn parses_field_27() {
+    let o = parse(&["--field-27".into(), "189".to_string()]).unwrap();
+    assert_eq!(o.field_27, 189);
+}
+
+#[test]
+fn parses_field_28() {
+    let o = parse(&["--field-28".into(), "196".to_string()]).unwrap();
+    assert_eq!(o.field_28, 196);
+}
+
+#[test]
+fn parses_field_29() {
+    let o = parse(&["--field-29".into(), "203".to_string()]).unwrap();
+    assert_eq!(o.field_29, 203);
+}
+

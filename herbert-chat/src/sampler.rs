@@ -155,19 +155,49 @@ impl Sampler {
         presence: f32,
         frequency: f32,
     ) -> u32 {
-        if (presence == 0.0 && frequency == 0.0) || recent.is_empty() {
+        self.pick_with(argmax, logits, recent, presence, frequency, 1.0, &[])
+    }
+
+    /// [`Sampler::pick`] with Hugging Face's `repetition_penalty` first (transformers'
+    /// `RepetitionPenaltyLogitsProcessor`, LiquidAI's recommendation for LFM3: 1.1): the logit
+    /// of every token of `seen` (the prompt's and the answer's, each once) divided by `repeat`
+    /// when positive, multiplied when negative. Then the presence and frequency penalties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_with(
+        &mut self,
+        argmax: u32,
+        logits: &[u16],
+        recent: &[u32],
+        presence: f32,
+        frequency: f32,
+        repeat: f32,
+        seen: &[u32],
+    ) -> u32 {
+        let repeats = repeat != 1.0 && repeat > 0.0 && !seen.is_empty();
+        let penalizes = (presence != 0.0 || frequency != 0.0) && !recent.is_empty();
+        if !repeats && !penalizes {
             return self.choose(argmax, logits);
         }
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        for &t in recent {
-            *counts.entry(t).or_default() += 1;
-        }
         let mut l = logits.to_vec();
-        for (&t, &c) in &counts {
-            if let Some(v) = l.get_mut(t as usize) {
-                *v = crate::half16::from_f32(
-                    crate::half16::to_f32(*v) - presence - c as f32 * frequency,
-                );
+        if repeats {
+            for &t in seen {
+                if let Some(v) = l.get_mut(t as usize) {
+                    let f = crate::half16::to_f32(*v);
+                    *v = crate::half16::from_f32(if f > 0.0 { f / repeat } else { f * repeat });
+                }
+            }
+        }
+        if penalizes {
+            let mut counts: HashMap<u32, u32> = HashMap::new();
+            for &t in recent {
+                *counts.entry(t).or_default() += 1;
+            }
+            for (&t, &c) in &counts {
+                if let Some(v) = l.get_mut(t as usize) {
+                    *v = crate::half16::from_f32(
+                        crate::half16::to_f32(*v) - presence - c as f32 * frequency,
+                    );
+                }
             }
         }
         let best = l
@@ -193,5 +223,41 @@ impl Sampler {
         self.state = s;
         let bits = s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
         bits as f32 / (1u64 << 24) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bf(v: &[f32]) -> Vec<u16> {
+        v.iter().map(|&x| crate::half16::from_f32(x)).collect()
+    }
+
+    /// Hugging Face's rule: a positive logit divided, a negative one multiplied; greedy takes the
+    /// argmax after it.
+    #[test]
+    fn repetition_penalty_like_transformers() {
+        let mut s = Sampler::new(Sampling::greedy());
+        // 2.0 seen → 2.0 / 1.5 = 1.33 < 1.8: the unseen token wins.
+        assert_eq!(
+            s.pick_with(0, &bf(&[2.0, 1.8, -1.0]), &[], 0.0, 0.0, 1.5, &[0]),
+            1
+        );
+        // Not seen: unchanged.
+        assert_eq!(
+            s.pick_with(0, &bf(&[2.0, 1.8, -1.0]), &[], 0.0, 0.0, 1.5, &[2]),
+            0
+        );
+        // A negative logit seen gets more negative: -0.5 × 2 = -1.0 < -0.8.
+        assert_eq!(
+            s.pick_with(0, &bf(&[-0.5, -0.8, -3.0]), &[], 0.0, 0.0, 2.0, &[0]),
+            1
+        );
+        // 1.0: nothing changes.
+        assert_eq!(
+            s.pick_with(0, &bf(&[2.0, 1.8]), &[], 0.0, 0.0, 1.0, &[0]),
+            0
+        );
     }
 }

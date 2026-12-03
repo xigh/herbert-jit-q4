@@ -46,6 +46,7 @@ use crate::audio::{self, Recording};
 use crate::backend::{Audio, Backend};
 use crate::image::{self, Image};
 use crate::prefix::PrefixCache;
+use crate::repetition::{digit_mask, RepetitionGuard, RepetitionWatch};
 use herbert_chat::sampler::{Sampler, Sampling, PENALTY_LAST_N};
 use herbert_chat::{Dialect, Piece, Template};
 use serde_json::{json, Value};
@@ -250,6 +251,8 @@ pub struct WorkerOptions {
     /// `--presence-penalty`: the presence penalty of a request that sends none (llama-server's
     /// flag).
     pub presence_default: f32,
+    /// `--repetition`: the rule that stops a generation going round in circles, or `None`.
+    pub repetition: Option<RepetitionGuard>,
     /// The `system_fingerprint` of the answers: the engine's crate.
     pub fingerprint: &'static str,
 }
@@ -286,6 +289,9 @@ pub struct Worker<B: Backend> {
     /// A late-interaction reranker (ColBERT): the query and the documents encoded apart, the score
     /// MaxSim.
     pub colbert: Option<crate::colbert::ColBert>,
+    /// The tokens made of digits ([`digit_mask`]), read from the vocabulary at the first
+    /// generation that watches.
+    digits: Option<Arc<[bool]>>,
 }
 
 /// Fewer shared tokens than this are not worth a copy of the state.
@@ -423,6 +429,7 @@ impl<B: Backend> Worker<B> {
             audio_tokens,
             reranker: None,
             colbert: None,
+            digits: None,
         }
     }
 
@@ -1029,6 +1036,13 @@ impl<B: Backend> Worker<B> {
             .as_f64()
             .map(|v| v as f32)
             .unwrap_or(self.o.presence_default);
+        // Hugging Face's `repetition_penalty` (vLLM's name; llama-server's `repeat_penalty` read
+        // too), over the prompt's and the answer's tokens as transformers does it, not
+        // llama-server's last 64: 1.0 (none) by default.
+        let repeat = body["repetition_penalty"]
+            .as_f64()
+            .or_else(|| body["repeat_penalty"].as_f64())
+            .unwrap_or(1.0) as f32;
         let frequency = body["frequency_penalty"].as_f64().unwrap_or(0.0) as f32;
         let max_tokens = body["max_tokens"]
             .as_u64()
@@ -1271,7 +1285,7 @@ impl<B: Backend> Worker<B> {
             common = self.history.len();
         }
         eprintln!(
-            "[req {id}] {} messages, {} tools, thinking {thinking}, stream {stream}, temperature {} top_k {} top_p {} min_p {} presence {presence} frequency {frequency} seed {}, max_tokens {max_tokens} · prompt {} tokens, {common} reused from the cache ({how}), {} to feed",
+            "[req {id}] {} messages, {} tools, thinking {thinking}, stream {stream}, temperature {} top_k {} top_p {} min_p {} presence {presence} frequency {frequency} repetition_penalty {repeat} seed {}, max_tokens {max_tokens} · prompt {} tokens, {common} reused from the cache ({how}), {} to feed",
             messages.as_array().map_or(0, Vec::len),
             tools.and_then(Value::as_array).map_or(0, Vec::len),
             sampling.temperature,
@@ -1438,6 +1452,23 @@ impl<B: Backend> Worker<B> {
         let mut produced: Vec<u32> = Vec::new();
         let mut finish = "stop";
         let mut cancelled = false;
+        // `--repetition`: the tokens watched as they are drawn; `repeated` once they go round in
+        // circles.
+        let mut watch = self.o.repetition.map(|g| {
+            // The digit tokens are only read from the vocabulary when the rule folds them (`DIGITS`
+            // > 0).
+            let digits = (g.digits > 0).then(|| {
+                self.digits
+                    .get_or_insert_with(|| digit_mask(&self.tokenizer).into())
+                    .clone()
+            });
+            let w = RepetitionWatch::new(g, digits);
+            match self.dialect.call_markers() {
+                Some((open, close)) => w.ignoring(open, close),
+                None => w,
+            }
+        });
+        let mut repeated = None;
         let room = if max_tokens == 0 {
             cap - ids.len()
         } else {
@@ -1508,13 +1539,38 @@ impl<B: Backend> Worker<B> {
         if n_probs > 0 {
             probs.push(top_candidates(self.engine.logits(), n_probs));
         }
+        // `repetition_penalty`: the tokens seen so far, each once (the prompt's, then the answer's
+        // as they come).
+        let mut seen: Vec<u32> = Vec::new();
+        let mut seen_set = std::collections::HashSet::new();
+        if repeat != 1.0 {
+            for &t in &ids {
+                if seen_set.insert(t) {
+                    seen.push(t);
+                }
+            }
+        }
         let first = if ignore_eos && (mask_always || stops.contains(&argmax)) {
             let (a, l) = without_stops(self.engine.logits(), &stops);
-            sampler.pick(a, &l, &[], presence, frequency)
+            sampler.pick_with(a, &l, &[], presence, frequency, repeat, &seen)
         } else {
-            sampler.pick(argmax, self.engine.logits(), &[], presence, frequency)
+            sampler.pick_with(
+                argmax,
+                self.engine.logits(),
+                &[],
+                presence,
+                frequency,
+                repeat,
+                &seen,
+            )
         };
+        if repeat != 1.0 && seen_set.insert(first) {
+            seen.push(first);
+        }
         produced.push(first);
+        if let Some(w) = watch.as_mut() {
+            w.push(first);
+        }
         if !stops.contains(&first) {
             let pieces = parser.push(&tok, first);
             if !emit(
@@ -1541,10 +1597,15 @@ impl<B: Backend> Worker<B> {
                         let recent = &produced[produced.len().saturating_sub(PENALTY_LAST_N)..];
                         let t = if ignore_eos && (mask_always || stops.contains(&argmax)) {
                             let (a, l) = without_stops(logits, &stops);
-                            sampler.pick(a, &l, recent, presence, frequency)
+                            sampler.pick_with(a, &l, recent, presence, frequency, repeat, &seen)
                         } else {
-                            sampler.pick(argmax, logits, recent, presence, frequency)
+                            sampler.pick_with(
+                                argmax, logits, recent, presence, frequency, repeat, &seen,
+                            )
                         };
+                        if repeat != 1.0 && seen_set.insert(t) {
+                            seen.push(t);
+                        }
                         produced.push(t);
                         if stops.contains(&t) {
                             return None;
@@ -1559,6 +1620,12 @@ impl<B: Backend> Worker<B> {
                             &mut calls,
                         ) {
                             cancelled = true;
+                            return None;
+                        }
+                        // Going round in circles: this token is the last, sent and kept like the
+                        // others but not fed.
+                        if let Some(r) = watch.as_mut().and_then(|w| w.push(t)) {
+                            repeated = Some(r);
                             return None;
                         }
                         Some(t)
@@ -1591,6 +1658,28 @@ impl<B: Backend> Worker<B> {
         );
         if !calls.is_empty() && finish == "stop" {
             finish = "tool_calls";
+        }
+        if let (Some(r), false) = (&repeated, cancelled) {
+            // Not an answer: neither « stop » nor « tool_calls », whatever the parser made of the
+            // end.
+            finish = "repetition";
+            let g = self.o.repetition.unwrap_or_default();
+            let unit = self
+                .tokenizer
+                .decode(
+                    &produced[produced.len().saturating_sub(r.period.min(48))..],
+                    false,
+                )
+                .unwrap_or_default();
+            eprintln!(
+                "[req {id}] repetition: {} of the last {} tokens repeat what was written {} tokens before (rule {g}), stopped at token {} after {:.2} s · « {} »",
+                r.recycled,
+                g.window,
+                r.period,
+                r.at,
+                t_gen.elapsed().as_secs_f64(),
+                unit.replace('\n', "⏎")
+            );
         }
         if cancelled {
             finish = "cancelled";

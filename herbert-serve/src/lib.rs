@@ -9,6 +9,7 @@
 //! | `audio`   | the recordings of a request: WAV read, resampled to the engine's rate, told apart |
 //! | `worker`  | the requests answered one at a time: the prefix reused, the side state, the answer streamed |
 //! | `prefix`  | the K/V of the stable prefixes on disk (`--prefix-cache`) |
+//! | `repetition` | the generation that goes round in circles, seen as it decodes and stopped (`--repetition`, `finish_reason` « repetition ») |
 //! | `qwen3`   | Qwen3-Embedding and Qwen3-Reranker: told apart from a chat model, the reranker's prompt and score |
 //! | `server`  | the routes, the load and unload, the command line every engine's server shares |
 //!
@@ -21,6 +22,7 @@ pub mod colbert;
 pub mod image;
 pub mod prefix;
 pub mod qwen3;
+pub mod repetition;
 pub mod server;
 pub mod worker;
 

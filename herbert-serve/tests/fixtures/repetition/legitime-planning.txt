@@ -1,0 +1,35 @@
+Planning des astreintes de décembre 2026 :
+
+| Date | Jour | Équipe | Créneau | Responsable |
+|---|---|---|---|---|
+| 01/12/2026 | mardi | Équipe B | 6 h – 14 h | Olivier Fabre |
+| 02/12/2026 | mercredi | Équipe C | 6 h – 14 h | Sophie Martin |
+| 03/12/2026 | jeudi | Équipe A | 14 h – 22 h | Julie Roux |
+| 04/12/2026 | vendredi | Équipe B | 14 h – 22 h | Thomas Petit |
+| 05/12/2026 | samedi | Équipe C | 14 h – 22 h | Léa Garnier |
+| 06/12/2026 | dimanche | Équipe A | 22 h – 6 h | Hugo Bernard |
+| 07/12/2026 | lundi | Équipe B | 22 h – 6 h | Karim Benali |
+| 08/12/2026 | mardi | Équipe C | 22 h – 6 h | Olivier Fabre |
+| 09/12/2026 | mercredi | Équipe A | 6 h – 14 h | Sophie Martin |
+| 10/12/2026 | jeudi | Équipe B | 6 h – 14 h | Julie Roux |
+| 11/12/2026 | vendredi | Équipe C | 6 h – 14 h | Thomas Petit |
+| 12/12/2026 | samedi | Équipe A | 14 h – 22 h | Léa Garnier |
+| 13/12/2026 | dimanche | Équipe B | 14 h – 22 h | Hugo Bernard |
+| 14/12/2026 | lundi | Équipe C | 14 h – 22 h | Karim Benali |
+| 15/12/2026 | mardi | Équipe A | 22 h – 6 h | Olivier Fabre |
+| 16/12/2026 | mercredi | Équipe B | 22 h – 6 h | Sophie Martin |
+| 17/12/2026 | jeudi | Équipe C | 22 h – 6 h | Julie Roux |
+| 18/12/2026 | vendredi | Équipe A | 6 h – 14 h | Thomas Petit |
+| 19/12/2026 | samedi | Équipe B | 6 h – 14 h | Léa Garnier |
+| 20/12/2026 | dimanche | Équipe C | 6 h – 14 h | Hugo Bernard |
+| 21/12/2026 | lundi | Équipe A | 14 h – 22 h | Karim Benali |
+| 22/12/2026 | mardi | Équipe B | 14 h – 22 h | Olivier Fabre |
+| 23/12/2026 | mercredi | Équipe C | 14 h – 22 h | Sophie Martin |
+| 24/12/2026 | jeudi | Équipe A | 22 h – 6 h | Julie Roux |
+| 25/12/2026 | vendredi | Équipe B | 22 h – 6 h | Thomas Petit |
+| 26/12/2026 | samedi | Équipe C | 22 h – 6 h | Léa Garnier |
+| 27/12/2026 | dimanche | Équipe A | 6 h – 14 h | Hugo Bernard |
+| 28/12/2026 | lundi | Équipe B | 6 h – 14 h | Karim Benali |
+| 29/12/2026 | mardi | Équipe C | 6 h – 14 h | Olivier Fabre |
+| 30/12/2026 | mercredi | Équipe A | 14 h – 22 h | Sophie Martin |
+| 31/12/2026 | jeudi | Équipe B | 14 h – 22 h | Julie Roux |
