@@ -382,6 +382,23 @@ pub(crate) struct ShortConvCall {
     pub output: *mut u16,
     pub rows: *const usize,
 }
+/// What the bidirectional short convolution reads and writes (LFM2 as an encoder,
+/// `Lfm2BidirectionalModel`), per row of the block: `B`, `C`, `x` in f32 (`B` overwritten by `B ·
+/// x`), the weights (bf16, tap-major by blocks of sixteen channels, as [`ShortConvCall`]), each
+/// row's place in its input and that input's length (`bounds[2r]`, `bounds[2r + 1]`), the output
+/// `bf16(C · conv)`. No state: the conv sees the rows of the block on both sides, zero past
+/// either end of the row's input.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ShortConvBidirCall {
+    pub b: *mut f32,
+    pub c: *const f32,
+    pub x: *const f32,
+    pub weights: *const u16,
+    pub bounds: *const u32,
+    pub output: *mut u16,
+    pub rows: *const usize,
+}
 /// What LFM3's gate per head reads and writes, per row of the block: the attention's output (`heads
 /// · head_dim` bf16 a row, gated in place) and the gate's logits (`self_attn.gate_proj`, `heads`
 /// bf16 a row).

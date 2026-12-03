@@ -369,6 +369,15 @@ pub(crate) trait KernelSet {
             "this target has no short convolution (LFM2)".into(),
         ))
     }
+    /// `(call: *const ShortConvBidirCall, channel block)`: LFM2's short convolution read as an
+    /// encoder (not causal, bounded by each row's input), sixteen of `width` channels, `taps`
+    /// taps.
+    fn short_conv_bidir(width: usize, taps: usize) -> Kernel {
+        let _ = (width, taps);
+        Err(ExecutionError(
+            "this target has no bidirectional short convolution (LFM2 encoder)".into(),
+        ))
+    }
     /// `(call: *const HeadGateCall, head)`: LFM3's gate on one head's output over the block's rows,
     /// `heads` heads of `head_dim`: `o = bf16(o · bf16(σ(g)))`.
     fn head_gate(heads: usize, head_dim: usize) -> Kernel {

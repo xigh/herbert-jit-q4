@@ -217,6 +217,7 @@ pub fn loaded<B: Backend>(
     if let crate::qwen3::Head::Reranker(r) = crate::qwen3::head(dir)? {
         worker.reranker = Some(r);
     }
+    worker.colbert = crate::colbert::ColBert::from_dir(dir, &tokenizer)?;
     Ok(Loaded {
         template,
         tokenizer,

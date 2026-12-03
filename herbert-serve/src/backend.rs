@@ -177,6 +177,17 @@ pub trait Backend: 'static {
         }
         Ok(out)
     }
+    /// A late-interaction model's vectors (ColBERT, [`crate::colbert`]): for each input `(ids,
+    /// keys)` (its tokens, of which the first `keys` are attended to; the others attend but are
+    /// not attended to), one vector per token, rows of [`Backend::token_dim`] values of unit
+    /// length, flat. The server builds the inputs and scores them (`/v1/rerank`).
+    fn token_vectors(&mut self, _inputs: &[(&[u32], usize)]) -> Result<Vec<Vec<f32>>> {
+        Err("this model gives no token vectors".into())
+    }
+    /// The size of [`Backend::token_vectors`]'s rows, `None` when the model gives none.
+    fn token_dim(&self) -> Option<usize> {
+        None
+    }
     /// The image tower, `None` without one.
     fn vision(&self) -> Option<Vision> {
         None

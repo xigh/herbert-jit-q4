@@ -131,6 +131,133 @@ pub(crate) fn short_conv(width: usize, taps: usize) -> Result<GeneratedKernel, E
     unsafe { GeneratedKernel::new(build().map_err(err)?) }
 }
 
+/// `(call: *const ShortConvBidirCall, channel block)`: the short convolution of LFM2 read as an
+/// encoder (`modeling_lfm2_bidirectional.py`: `F.conv1d` with `padding = taps / 2`, the output
+/// trimmed to the input's length), sixteen channels of `width`, the `rows` rows of the block. Two
+/// passes over the rows: `bx = B · x` in f32, written over `B`; then for each row `r`, at place `p`
+/// of an input of `n` rows (`bounds`), `conv = Σ_j w_j · bx[r + j − taps/2]` over the taps whose
+/// row is in the same input (`0 ≤ p + j − taps/2 < n`; the others are zeros), one fused
+/// multiply-add per tap from zero, in tap order; `y = bf16(C · conv)`, nearest even. Nothing
+/// rounded before `y`: `B`, `C`, `x` are the f32 outputs of `in_proj`. Two halves of eight channels
+/// in `ymm`, each tap's weights widened once into a register (`taps` ≤ 4).
+pub(crate) fn short_conv_bidir(
+    width: usize,
+    taps: usize,
+) -> Result<GeneratedKernel, ExecutionError> {
+    if width == 0
+        || !width.is_multiple_of(16)
+        || width * 4 * taps > i32::MAX as usize / 2
+        || !(1..=4).contains(&taps)
+    {
+        return Err(ExecutionError(format!(
+            "no bidirectional short convolution of {width} channels and {taps} taps"
+        )));
+    }
+    use crate::jit::execution::abi::ShortConvBidirCall as Call;
+    let wreg = |j: usize, h: usize| [ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11][2 * j + h];
+    let field = |f: usize| f as i32;
+    let stride = (width * 4) as i32;
+    let half = (taps / 2) as i32;
+    let build = || -> Result<Vec<u8>, iced_x86::IcedError> {
+        let mut a = CodeAssembler::new(64)?;
+        a.set_prefer_vex(true);
+        let mut exit = a.create_label();
+        let mut first = a.create_label();
+        let mut second = a.create_label();
+        // rax = rows, r8 = B, r9 = C, r10 = x, r11 = output, rdx = bounds, rcx = weights of the
+        // block.
+        a.mov(rax, qword_ptr(rdi + field(offset_of!(Call, rows))))?;
+        a.mov(rax, qword_ptr(rax))?;
+        a.test(rax, rax)?;
+        a.je(exit)?;
+        a.imul_3(r8, rsi, 64)?;
+        a.mov(r9, r8)?;
+        a.mov(r10, r8)?;
+        a.add(r8, qword_ptr(rdi + field(offset_of!(Call, b))))?;
+        a.add(r9, qword_ptr(rdi + field(offset_of!(Call, c))))?;
+        a.add(r10, qword_ptr(rdi + field(offset_of!(Call, x))))?;
+        a.imul_3(r11, rsi, 32)?;
+        a.add(r11, qword_ptr(rdi + field(offset_of!(Call, output))))?;
+        a.mov(rdx, qword_ptr(rdi + field(offset_of!(Call, bounds))))?;
+        a.imul_3(rcx, rsi, (32 * taps) as i32)?;
+        a.add(rcx, qword_ptr(rdi + field(offset_of!(Call, weights))))?;
+        // The weights of each tap, widened once.
+        for j in 0..taps {
+            for h in 0..2 {
+                a.vpmovzxwd(wreg(j, h), xmmword_ptr(rcx + (32 * j + 16 * h) as i32))?;
+                a.vpslld(wreg(j, h), wreg(j, h), 16u32)?;
+            }
+        }
+        for (x, y, value) in [
+            (xmm12, ymm12, 1u32),
+            (xmm13, ymm13, 0x7fff),
+            (xmm15, ymm15, 0xffff_0000),
+        ] {
+            a.mov(esi, value)?;
+            a.vmovd(x, esi)?;
+            a.vpbroadcastd(y, x)?;
+        }
+        // First pass: B = B · x.
+        a.mov(rcx, rax)?;
+        a.mov(rdi, r8)?;
+        a.mov(rsi, r10)?;
+        a.set_label(&mut first)?;
+        for h in 0..2i32 {
+            a.vmovups(ymm0, ymmword_ptr(rdi + 32 * h))?;
+            a.vmulps(ymm0, ymm0, ymmword_ptr(rsi + 32 * h))?;
+            a.vmovups(ymmword_ptr(rdi + 32 * h), ymm0)?;
+        }
+        a.add(rdi, stride)?;
+        a.add(rsi, stride)?;
+        a.dec(rcx)?;
+        a.jnz(first)?;
+        // Second pass: the conv within the row's input, then `C ·`.
+        a.mov(rcx, rax)?;
+        a.mov(rdi, r8)?;
+        a.set_label(&mut second)?;
+        a.mov(esi, dword_ptr(rdx))?;
+        a.mov(r10d, dword_ptr(rdx + 4))?;
+        a.vxorps(ymm0, ymm0, ymm0)?;
+        a.vxorps(ymm1, ymm1, ymm1)?;
+        for j in 0..taps {
+            let d = j as i32 - half;
+            let mut skip = a.create_label();
+            if d < 0 {
+                a.cmp(esi, -d)?;
+                a.jb(skip)?;
+            } else if d > 0 {
+                a.lea(eax, ptr(rsi + d))?;
+                a.cmp(eax, r10d)?;
+                a.jae(skip)?;
+            }
+            a.vfmadd231ps(ymm0, wreg(j, 0), ymmword_ptr(rdi + d * stride))?;
+            a.vfmadd231ps(ymm1, wreg(j, 1), ymmword_ptr(rdi + d * stride + 32))?;
+            a.set_label(&mut skip)?;
+            a.nop()?;
+        }
+        for (h, acc) in [(0i32, ymm0), (1, ymm1)] {
+            a.vmulps(acc, acc, ymmword_ptr(r9 + 32 * h))?;
+            round(&mut a, acc)?;
+            a.vpsrld(acc, acc, 16u32)?;
+            a.vextracti128(xmm2, acc, 1)?;
+            let low = if h == 0 { xmm0 } else { xmm1 };
+            a.vpackusdw(low, low, xmm2)?;
+            a.vmovdqu(xmmword_ptr(r11 + 16 * h), low)?;
+        }
+        a.add(rdi, stride)?;
+        a.add(r9, stride)?;
+        a.add(r11, (width * 2) as i32)?;
+        a.add(rdx, 8)?;
+        a.dec(rcx)?;
+        a.jnz(second)?;
+        a.set_label(&mut exit)?;
+        a.vzeroupper()?;
+        a.ret()?;
+        a.assemble(0)
+    };
+    unsafe { GeneratedKernel::new(build().map_err(err)?) }
+}
+
 /// `(call: *const HeadGateCall, head)`: LFM3's gate on one head's output, the `rows` rows of the
 /// block in order, as `Lfm3Attention` computes it in bf16: `s = bf16(σ(g))`, `g` the head's bf16
 /// logit (`1 / (1 + e)` for `g ≥ 0`, `e / (1 + e)` below, `e = exp(−|g|)`, the exponential of the

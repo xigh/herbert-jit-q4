@@ -40,10 +40,13 @@
 //! Embedding and reranking models, each an encoder in one generated program, `/v1/embeddings` or
 //! `/v1/rerank` and no chat route: EmbeddingGemma 2 (`embedding_gemma2`: text and images,
 //! `engine/embed_gemma.rs`), XLM-RoBERTa (`xlm-roberta`: BAAI/bge-m3, BAAI/bge-reranker-v2-m3,
-//! `engine/xlmr.rs`); their projections in Q4 by default (`Q4_0`'s grid), bf16 under `--tune
-//! emb.weights=16`; the inputs of a request in blocks of `--ctx` rows. A Qwen3 embedding model
-//! or reranker takes the same Q4 default. `HERBERT_ENCODER_TIMES=1` prints the times of each block,
-//! `HERBERT_ENCODER_PROFILE=1` (x86-64) the encoder's time by operation.
+//! `engine/xlmr.rs`), the bidirectional LFM2 (`lfm2` with the architecture
+//! `Lfm2BidirectionalModel`: LiquidAI/LFM2.5-Embedding-350M on `/v1/embeddings`,
+//! LFM2.5-ColBERT-350M on `/v1/rerank` by MaxSim, `engine/lfm2enc.rs`; x86-64); their projections
+//! in Q4 by default (`Q4_0`'s grid), bf16 under `--tune emb.weights=16`; the inputs of a request in
+//! blocks of `--ctx` rows. A Qwen3 embedding model or reranker takes the same Q4 default.
+//! `HERBERT_ENCODER_TIMES=1` prints the times of each block, `HERBERT_ENCODER_PROFILE=1` (x86-64)
+//! the encoder's time by operation.
 //!
 //! Gemma 4 E2B, E4B and 12B read images (x86-64, AArch64): the vision tower (12B: its encoder-free
 //! embedder) in emitted kernels, mounted at the first image, its soft tokens fed as one block
@@ -234,6 +237,48 @@ impl Loader for Jit {
             );
             let desc = format!(
                 "threads {}, {}",
+                self.threads,
+                if engine.quantized {
+                    "quantized"
+                } else {
+                    "bf16"
+                }
+            );
+            return herbert_serve::loaded(
+                engine,
+                &dir,
+                alias,
+                so,
+                self.build_info(),
+                "herbert-jit",
+                desc,
+            );
+        }
+        // The bidirectional LFM2 (LFM2.5-Embedding-350M, LFM2.5-ColBERT-350M): its encoder,
+        // `/v1/embeddings` (CLS) or `/v1/rerank` (MaxSim), no chat; before the text engine,
+        // which takes the causal `lfm2`. `--ctx` caps the tokens of one input (8 192 at
+        // most); the inputs of a request run in blocks of 1 024 rows (`HERBERT_LFM2_BLOCK_ROWS`).
+        if herbert_jit_q4::engine::lfm2enc::detect(&dir) {
+            let engine = herbert_jit_q4::engine::lfm2enc::Lfm2Enc::load(
+                &dir,
+                self.threads,
+                so.ctx,
+                &self.encoder_tuning(),
+            )
+            .map_err(|e| e.to_string())?;
+            let head = if engine.token_dim().is_some() {
+                "ColBERT, MaxSim"
+            } else {
+                "CLS"
+            };
+            eprintln!(
+                "[engine] {}: bidirectional LFM2 ({head}) loaded in {:.1} s, {} tokens per input",
+                herbert_jit_q4::core::isa::summary(),
+                engine.load_seconds,
+                engine.capacity()
+            );
+            let desc = format!(
+                "threads {}, bidirectional LFM2 ({head}), {}",
                 self.threads,
                 if engine.quantized {
                     "quantized"

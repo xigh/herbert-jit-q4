@@ -6,6 +6,7 @@ pub mod audio;
 pub mod embed_gemma;
 pub mod engine;
 pub mod geometry;
+pub mod lfm2enc;
 pub mod loader;
 pub mod packs;
 pub mod prefill_profile;

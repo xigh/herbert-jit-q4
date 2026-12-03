@@ -1383,3 +1383,601 @@ pub(crate) fn lower_xlmr_head(
     )?;
     program.finish_with_instrumentation(1, spin, false, false, false, false)
 }
+
+// ── LFM2, bidirectional (LFM2.5-Embedding, LFM2.5-ColBERT) ──────────────────
+
+/// The geometry of a bidirectional LFM2 encoder (`Lfm2BidirectionalModel`).
+#[derive(Clone, Debug)]
+pub struct Lfm2EncoderShape {
+    /// The width of the rows.
+    pub hidden: usize,
+    /// Query heads.
+    pub heads: usize,
+    /// K/V heads.
+    pub kv_heads: usize,
+    /// The head size.
+    pub head_dim: usize,
+    /// The MLP's width.
+    pub intermediate: usize,
+    /// The short convolution's taps.
+    pub taps: usize,
+    /// Per layer: an attention layer, else a short convolution.
+    pub attention: Vec<bool>,
+    /// The RMS norms' epsilon.
+    pub eps: f32,
+    /// The rows of one block at most.
+    pub rows: usize,
+    /// A late-interaction model's projection of every row (`Dense`, `hidden → dense`, f32 out), 0
+    /// without it.
+    pub dense: usize,
+}
+
+/// One layer's weights: the norms bf16, the projections packed as the text's GEMMs read them.
+pub struct Lfm2EncoderLayer<'a> {
+    /// `operator_norm`, `ffn_norm`.
+    pub norms: [&'a [u16]; 2],
+    /// A conv layer: `in_proj` split in `B`, `C`, `x`, then `out_proj`; an attention layer: `q`,
+    /// `k`, `v`, `out_proj`.
+    pub mixer: [&'a [u16]; 4],
+    /// A conv layer: its weights, bf16 tap-major by blocks of sixteen channels; an attention
+    /// layer: `q_layernorm`, `k_layernorm` (`[head_dim]` each, end to end).
+    pub small: &'a [u16],
+    /// `w1`, `w3`, `w2`.
+    pub mlp: [&'a [u16]; 3],
+}
+
+/// The encoder's weights.
+pub struct Lfm2EncoderWeights<'a> {
+    /// `embedding_norm`.
+    pub final_norm: &'a [u16],
+    /// The `Dense` of a late-interaction model, packed bf16 whatever the layers' format (`dense ×
+    /// hidden`).
+    pub dense: &'a [u16],
+    /// The layers.
+    pub layers: Vec<Lfm2EncoderLayer<'a>>,
+}
+
+/// The encoder's buffers, for its largest block. The host writes `h` (the embedding rows of the
+/// inputs, end to end), `cos` / `sin` (each row's RoPE angles: its place in its input), `segments`
+/// (each row's keys: the first and the end row of its input's attended rows) and `bounds` (each
+/// row's place in its input and that input's length: the conv) before a call; `out` holds every row
+/// after `embedding_norm`, `dense` their projection (f32) when there is one.
+pub struct Lfm2EncoderBuffers {
+    /// `[rows][hidden]`: the residual (the embedding rows on entry).
+    pub h: AVec<u16>,
+    /// `[rows][hidden]`: the rows after `embedding_norm`.
+    pub out: AVec<u16>,
+    /// `[rows][dense]`: their projection, f32 (empty without a `Dense`).
+    pub dense: AVec<f32>,
+    /// `[rows][head_dim / 2]`: the RoPE cosines of each row.
+    pub cos: AVec<u16>,
+    /// `[rows][head_dim / 2]`: the RoPE sines of each row.
+    pub sin: AVec<u16>,
+    /// `[rows][2]`: the keys of each row (first and end row, [`AttentionSpec::segments`]).
+    pub segments: AVec<u32>,
+    /// `[rows][2]`: each row's place in its input and that input's rows (the conv's bounds).
+    pub bounds: AVec<u32>,
+    xn: AVec<u16>,
+    q: AVec<u16>,
+    k: AVec<u16>,
+    v: AVec<u16>,
+    attn: AVec<u16>,
+    o: AVec<u16>,
+    gate: AVec<u16>,
+    up: AVec<u16>,
+    bs: AVec<f32>,
+    cs: AVec<f32>,
+    xs: AVec<f32>,
+    keys: AVec<u16>,
+    values: AVec<u16>,
+    keys_r16: AVec<u16>,
+    values_r16: AVec<u16>,
+    scores: AVec<f32>,
+    packed: AVec<u16>,
+    scores_stride: usize,
+}
+
+impl Lfm2EncoderBuffers {
+    /// Everything, zeroed, for `s` and `workers` participants.
+    pub fn new(s: &Lfm2EncoderShape, workers: usize) -> Self {
+        let (r, h, inter, hd) = (s.rows, s.hidden, s.intermediate, s.head_dim);
+        let (qw, kw) = (s.heads * hd, s.kv_heads * hd);
+        let mut ns = vec![h, qw, kw, inter];
+        if s.dense > 0 {
+            ns.push(s.dense);
+        }
+        let packed = packed_len(r, &[h, qw, inter], &ns);
+        let scores_stride = crate::jit::sdpa::full_scratch_f32(r, hd);
+        let (cap, r16) = kv_layout(r);
+        Self {
+            h: AVec::zeroed(r * h),
+            out: AVec::zeroed(r * h),
+            dense: AVec::zeroed(r * s.dense),
+            cos: AVec::zeroed(r * hd / 2),
+            sin: AVec::zeroed(r * hd / 2),
+            segments: AVec::zeroed(2 * r),
+            bounds: AVec::zeroed(2 * r),
+            xn: AVec::zeroed(r * h),
+            q: AVec::zeroed(r * qw),
+            k: AVec::zeroed(r * kw),
+            v: AVec::zeroed(r * kw),
+            attn: AVec::zeroed(r * h.max(qw)),
+            o: AVec::zeroed(r * h),
+            gate: AVec::zeroed(r * inter),
+            up: AVec::zeroed(r * inter),
+            bs: AVec::zeroed(r * h),
+            cs: AVec::zeroed(r * h),
+            xs: AVec::zeroed(r * h),
+            keys: AVec::zeroed(cap * kw),
+            values: AVec::zeroed(cap * kw),
+            keys_r16: AVec::zeroed(if r16 { cap * kw } else { 0 }),
+            values_r16: AVec::zeroed(if r16 { cap * kw } else { 0 }),
+            scores: AVec::zeroed(scores_stride * workers.max(1)),
+            packed: AVec::zeroed(packed.max(1)),
+            scores_stride,
+        }
+    }
+
+    /// Bytes reserved.
+    pub fn bytes(&self) -> usize {
+        let u16s = [
+            &self.h,
+            &self.out,
+            &self.cos,
+            &self.sin,
+            &self.xn,
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.attn,
+            &self.o,
+            &self.gate,
+            &self.up,
+            &self.keys,
+            &self.values,
+            &self.keys_r16,
+            &self.values_r16,
+            &self.packed,
+        ];
+        let f32s = [&self.dense, &self.bs, &self.cs, &self.xs, &self.scores];
+        u16s.iter().map(|b| b.len() * 2).sum::<usize>()
+            + f32s.iter().map(|b| b.len() * 4).sum::<usize>()
+            + (self.segments.len() + self.bounds.len()) * 4
+    }
+}
+
+/// A projection of `k` inputs into `n` f32 outputs in bf16 whatever `--q4` / `--int8` say (the
+/// `Dense` of a ColBERT, 16-bit as on the other engines): the GEMM of
+/// [`crate::jit::arch::gemm_plan_bf16`], `weights` packed by `PackedBf16R16Weight::pack_bf16`.
+#[allow(clippy::too_many_arguments)]
+fn projection_bf16_f32(
+    builder: &mut Builder,
+    label: &'static str,
+    x: Buffer,
+    weights: &[u16],
+    y: *mut f32,
+    k: usize,
+    n: usize,
+    packed: Buffer,
+    workers: usize,
+) -> std::result::Result<(), ExecutionError> {
+    let shape = GemmShape { k, n };
+    shape.check().map_err(err)?;
+    if weights.len()
+        < n.div_ceil(crate::jit::ir::ROWS_INTERLEAVED)
+            * crate::jit::ir::ROWS_INTERLEAVED
+            * k.next_multiple_of(2)
+    {
+        return Err(err(format!(
+            "lfm2 encoder: a packed weight of {} values for {n} × {k}",
+            weights.len()
+        )));
+    }
+    let plan = crate::jit::arch::gemm_plan_bf16(shape, builder.batch);
+    let activations: *const u8 = if plan.opts.matrix {
+        super::lowering::packed_matrix(builder, x, k, plan, Pack::Into(packed), workers, true)?
+    } else {
+        x.ptr.cast()
+    };
+    let kernel = crate::jit::gemm::get_or_compile(
+        shape,
+        plan.tile,
+        plan.opts,
+        false,
+        crate::jit::emit::AFormat::Bf16,
+    )
+    .map_err(err)?
+    .ok_or_else(|| err(format!("lfm2 encoder: the GEMM {k} → {n} is refused")))?;
+    let call = builder.keep(ex::abi::Bf16Call {
+        activations,
+        weights: weights.as_ptr(),
+        output: y.cast(),
+        rows: 0,
+        row_count: &raw const builder.frame.rows,
+    });
+    builder.label(label);
+    builder.grid(
+        Native::bf16_tile_selector(&kernel)?,
+        binding(&[(call as u64, 0), (0, 1)], &[]),
+        TaskGrid {
+            rows_per_task: kernel.tile().mr,
+            tasks_per_tile: kernel.n_tile_count(),
+            last_block_only: false,
+        },
+        workers,
+        workers,
+    )
+}
+
+/// The bidirectional LFM2 encoder's program over `b` for `workers` participants, as
+/// `modeling_lfm2_bidirectional.py` computes it (the layers of LFM2, pre-norm, two patches apart):
+/// per layer `xn = rms(h) · operator_norm`, then either the short convolution (`[B | C | x] =
+/// in_proj(xn)` in f32, `y = bf16(C · conv(B · x))`, the conv not causal and bounded by each row's
+/// input: `b.bounds`) or the attention (`q`, `k`, `v`, the per-head RMSNorms of `q` and `k`
+/// with their weights, RoPE over the whole head, every key of the row's input: `b.segments`, scaled
+/// by `1/√hd`), `h += out_proj(y)`; `h += w2(silu(w1(xn')) · w3(xn'))` with `xn' = rms(h) ·
+/// ffn_norm`. After the last layer `embedding_norm` of every row into `b.out`, and the `Dense` of a
+/// late-interaction model into `b.dense` (f32).
+pub(crate) fn lower_lfm2_encoder(
+    s: &Lfm2EncoderShape,
+    w: &Lfm2EncoderWeights<'_>,
+    b: &mut Lfm2EncoderBuffers,
+    workers: usize,
+    spin: Option<u32>,
+    trace: bool,
+) -> std::result::Result<Mounted, ExecutionError> {
+    let (rows, h, nh, kvh, hd, inter) = (
+        s.rows,
+        s.hidden,
+        s.heads,
+        s.kv_heads,
+        s.head_dim,
+        s.intermediate,
+    );
+    let (qd, kvd, half) = (nh * hd, kvh * hd, hd / 2);
+    if w.layers.len() != s.attention.len()
+        || hd % 4 != 0
+        || kvh == 0
+        || nh % kvh != 0
+        || h % 16 != 0
+        || w.final_norm.len() < h
+        || b.bounds.len() < 2 * rows
+        || b.segments.len() < 2 * rows
+    {
+        return Err(err("lfm2 encoder: a geometry this engine does not serve"));
+    }
+    if s.dense > 0 && b.dense.len() < rows * s.dense {
+        return Err(err("lfm2 encoder: the Dense's output is too short"));
+    }
+    let hk = head_kernels(hd, qd, rows, 0)?;
+    let (cap, r16) = kv_layout(rows);
+    let r16 = r16 && hk.block.is_some();
+    if b.scores_stride < hk.block.as_ref().map_or(0, |p| p.scratch_len())
+        || b.scores.len() < b.scores_stride * workers
+        || b.keys.len() < cap * kvd
+        || (r16 && b.keys_r16.len() < cap * kvd)
+    {
+        return Err(err(
+            "lfm2 encoder: the attention's scratch is larger than its slot",
+        ));
+    }
+    let norm_h = elem(ElemOp::RmsNorm, h)?;
+    let add_h = elem(ElemOp::ResidualAdd, h)?;
+    let swiglu = elem(ElemOp::SwiGlu, inter)?;
+    let packed = buffer(&mut b.packed);
+    let (x, xn, q, k, v, attn, o, gate, up, out) = (
+        buffer(&mut b.h),
+        buffer(&mut b.xn),
+        buffer(&mut b.q),
+        buffer(&mut b.k),
+        buffer(&mut b.v),
+        buffer(&mut b.attn),
+        buffer(&mut b.o),
+        buffer(&mut b.gate),
+        buffer(&mut b.up),
+        buffer(&mut b.out),
+    );
+    let f32buf = |v: &mut AVec<f32>| F32Buffer {
+        ptr: v.as_mut_ptr(),
+        len: v.len(),
+    };
+    let (bs, cs, xs) = (f32buf(&mut b.bs), f32buf(&mut b.cs), f32buf(&mut b.xs));
+    let team = (workers, workers);
+    let plan = std::env::var_os("HERBERT_ENCODER_PLAN").is_some_and(|v| v != "0");
+    let mut program = Builder::new(rows)?;
+    let builder = &mut program;
+    for (l, lw) in w.layers.iter().enumerate() {
+        builder.begin_layer(l);
+        norm(builder, &norm_h, x, lw.norms[0], xn, h, s.eps, team)?;
+        if s.attention[l] {
+            if lw.small.len() < 2 * hd {
+                return Err(err("lfm2 encoder: the head norms' weights are too short"));
+            }
+            projections(
+                builder,
+                xn,
+                &[
+                    Projection {
+                        weights: lw.mixer[0],
+                        output: q,
+                        n: qd,
+                    },
+                    Projection {
+                        weights: lw.mixer[1],
+                        output: k,
+                        n: kvd,
+                    },
+                    Projection {
+                        weights: lw.mixer[2],
+                        output: v,
+                        n: kvd,
+                    },
+                ],
+                h,
+                workers,
+                true,
+                Pack::Into(packed),
+            )?;
+            for (data, weight, heads, row) in [
+                (q, &lw.small[..hd], nh, qd),
+                (k, &lw.small[hd..2 * hd], kvh, kvd),
+            ] {
+                builder.label("head-norm-rope");
+                builder.rows(
+                    Native::norm_rope(Some(&hk.norm), &hk.rope, heads, hd)?,
+                    binding(
+                        &[
+                            (data.ptr as u64, row * 2),
+                            (weight.as_ptr() as u64, 0),
+                            (b.cos.as_ptr() as u64, half * 2),
+                            (b.sin.as_ptr() as u64, half * 2),
+                        ],
+                        &[s.eps],
+                    ),
+                    workers,
+                    workers,
+                )?;
+            }
+            let block = hk.block.as_deref();
+            if plan {
+                match block {
+                    Some(p) => eprintln!("[encoder plan] lfm2 {rows} rows, layer {l} head_dim {hd}: block of {} rows{}", p.rows(), if p.spec().full { ", unmasked" } else { "" }),
+                    None => eprintln!("[encoder plan] lfm2 {rows} rows, layer {l} head_dim {hd}: row kernel"),
+                }
+            }
+            let kv_call = builder.keep(ex::abi::KvCall {
+                keys: b.keys.as_mut_ptr(),
+                values: b.values.as_mut_ptr(),
+                input_keys: k.ptr,
+                input_values: v.ptr,
+                rows: &raw const builder.frame.rows,
+                past: &raw const builder.frame.position,
+                keys_r16: if r16 {
+                    b.keys_r16.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                values_r16: if r16 {
+                    b.values_r16.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+            });
+            let mut append = binding(&[(kv_call as u64, 0), (0, 1)], &[]);
+            append.tasks = kvh;
+            builder.label("kv-append");
+            builder.grid(
+                Native::kv_append(ex::abi::KvSpec {
+                    heads: kvh,
+                    head_dim: hd,
+                    stride: cap * hd,
+                    capacity: cap,
+                    max_batch: rows,
+                    r16,
+                })?,
+                append,
+                TaskGrid {
+                    rows_per_task: rows,
+                    tasks_per_tile: kvh,
+                    last_block_only: false,
+                },
+                workers,
+                workers,
+            )?;
+            let call = builder.keep(ex::abi::AttentionCall {
+                q: q.ptr,
+                keys: b.keys.as_ptr(),
+                values: b.values.as_ptr(),
+                output: attn.ptr,
+                rows: &raw const builder.frame.rows,
+                past: &raw const builder.frame.position,
+                kv_stride: cap * hd,
+                scale: 1.0 / (hd as f32).sqrt(),
+                sink: 0.0,
+                keys_r16: if r16 {
+                    b.keys_r16.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                values_r16: if r16 {
+                    b.values_r16.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                segments: b.segments.as_ptr(),
+            });
+            let mut args = binding(
+                &[(call as u64, 0), (0, 1), (b.scores.as_mut_ptr() as u64, 0)],
+                &[],
+            );
+            args.participant_strides[2] = (b.scores_stride * 4) as u64;
+            builder.label("attention");
+            builder.grid(
+                Native::attention_tile_selector(
+                    &hk.sdpa,
+                    block,
+                    ex::abi::AttentionSpec {
+                        heads: nh,
+                        gqa: nh / kvh,
+                        head_dim: hd,
+                        q_row: qd,
+                        q_head: hd,
+                        out_row: qd,
+                        grouped: false,
+                        kv_task: false,
+                        window: 0,
+                        whole_block: true,
+                        ahead: 0,
+                        segments: true,
+                    },
+                )?,
+                args,
+                TaskGrid {
+                    rows_per_task: block.map_or(1, |p| p.rows()),
+                    tasks_per_tile: nh,
+                    last_block_only: false,
+                },
+                workers,
+                workers,
+            )?;
+            projections(
+                builder,
+                attn,
+                &[Projection {
+                    weights: lw.mixer[3],
+                    output: o,
+                    n: h,
+                }],
+                qd,
+                workers,
+                true,
+                Pack::Into(packed),
+            )?;
+        } else {
+            projections_f32(
+                builder,
+                xn,
+                &[
+                    ProjectionF32 {
+                        weights: lw.mixer[0],
+                        output: bs,
+                        n: h,
+                    },
+                    ProjectionF32 {
+                        weights: lw.mixer[1],
+                        output: cs,
+                        n: h,
+                    },
+                    ProjectionF32 {
+                        weights: lw.mixer[2],
+                        output: xs,
+                        n: h,
+                    },
+                ],
+                h,
+                workers,
+                true,
+                Pack::Into(packed),
+            )?;
+            let call = builder.keep(ex::abi::ShortConvBidirCall {
+                b: bs.ptr,
+                c: cs.ptr,
+                x: xs.ptr,
+                weights: lw.small.as_ptr(),
+                bounds: b.bounds.as_ptr(),
+                output: attn.ptr,
+                rows: &raw const builder.frame.rows,
+            });
+            builder.label("short-convolution-bidirectional");
+            builder.grid(
+                Native::short_conv_bidir(h, s.taps)?,
+                binding(&[(call as u64, 0), (0, 1)], &[]),
+                TaskGrid {
+                    rows_per_task: rows,
+                    tasks_per_tile: h / 16,
+                    last_block_only: false,
+                },
+                workers,
+                workers,
+            )?;
+            projections(
+                builder,
+                attn,
+                &[Projection {
+                    weights: lw.mixer[3],
+                    output: o,
+                    n: h,
+                }],
+                h,
+                workers,
+                true,
+                Pack::Into(packed),
+            )?;
+        }
+        binary(builder, &add_h, x, o, h, team)?;
+        // The MLP.
+        norm(builder, &norm_h, x, lw.norms[1], xn, h, s.eps, team)?;
+        projections(
+            builder,
+            xn,
+            &[
+                Projection {
+                    weights: lw.mlp[0],
+                    output: gate,
+                    n: inter,
+                },
+                Projection {
+                    weights: lw.mlp[1],
+                    output: up,
+                    n: inter,
+                },
+            ],
+            h,
+            workers,
+            true,
+            Pack::Into(packed),
+        )?;
+        rows_node(
+            builder,
+            "mlp-swiglu",
+            &swiglu,
+            &[
+                (gate.ptr as u64, inter * 2),
+                (up.ptr as u64, inter * 2),
+                (gate.ptr as u64, inter * 2),
+            ],
+            &[],
+            workers,
+        )?;
+        projections(
+            builder,
+            gate,
+            &[Projection {
+                weights: lw.mlp[2],
+                output: o,
+                n: h,
+            }],
+            inter,
+            workers,
+            true,
+            Pack::Into(packed),
+        )?;
+        binary(builder, &add_h, x, o, h, team)?;
+        builder.layer_end(l);
+    }
+    norm(builder, &norm_h, x, w.final_norm, out, h, s.eps, team)?;
+    if s.dense > 0 {
+        projection_bf16_f32(
+            builder,
+            "dense",
+            out,
+            w.dense,
+            b.dense.as_mut_ptr(),
+            h,
+            s.dense,
+            packed,
+            workers,
+        )?;
+    }
+    program.finish_with_instrumentation(1, spin, trace, false, false, false)
+}

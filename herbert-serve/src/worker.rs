@@ -283,6 +283,9 @@ pub struct Worker<B: Backend> {
     /// Qwen3-Reranker: the pair in its prompt ([`crate::qwen3::Reranker::prompt`]) instead of the
     /// tokenizer's.
     pub reranker: Option<crate::qwen3::Reranker>,
+    /// A late-interaction reranker (ColBERT): the query and the documents encoded apart, the score
+    /// MaxSim.
+    pub colbert: Option<crate::colbert::ColBert>,
 }
 
 /// Fewer shared tokens than this are not worth a copy of the state.
@@ -419,6 +422,7 @@ impl<B: Backend> Worker<B> {
             image_tokens,
             audio_tokens,
             reranker: None,
+            colbert: None,
         }
     }
 
@@ -756,6 +760,9 @@ impl<B: Backend> Worker<B> {
         let top_n = body["top_n"]
             .as_u64()
             .map_or(docs.len(), |n| (n as usize).min(docs.len()));
+        if self.colbert.is_some() {
+            return self.rerank_late(id, &query, &docs, top_n, tx);
+        }
         let t = Instant::now();
         let (mut all, mut tokens) = (Vec::with_capacity(docs.len()), 0usize);
         let (tok, reranker) = (&*self.tokenizer, self.reranker.as_ref());
@@ -789,6 +796,67 @@ impl<B: Backend> Worker<B> {
             .map(|(i, s)| json!({ "index": i, "relevance_score": s }))
             .collect();
         eprintln!("[req {id}] rerank: {} documents, {tokens} tokens, {:.3} s (tokenizer {t_tok:.3} s, engine {t_eng:.3} s)", docs.len(), t.elapsed().as_secs_f64());
+        let answer = json!({ "model": self.model, "object": "list", "results": results, "usage": { "prompt_tokens": tokens, "total_tokens": tokens } });
+        let _ = tx.blocking_send(Out::Message(answer));
+        Ok(())
+    }
+
+    /// [`Self::rerank`] of a late-interaction model ([`crate::colbert`]): the query once and every
+    /// document, encoded apart in one call of the engine ([`Backend::token_vectors`]), each
+    /// document's score MaxSim against the query, the same answer as the pair route's.
+    fn rerank_late(
+        &mut self,
+        id: u64,
+        query: &str,
+        docs: &[String],
+        top_n: usize,
+        tx: Sender<Out>,
+    ) -> std::result::Result<(), (u16, Value)> {
+        let bad = |m: String| (400u16, error_body(400, "invalid_request_error", &m));
+        let internal = |m: String| (500u16, error_body(500, "server_error", &m));
+        let cb = self.colbert.as_ref().expect("a late-interaction model");
+        let dim = self
+            .engine
+            .token_dim()
+            .ok_or_else(|| internal("the engine gives no token vectors".into()))?;
+        let t = Instant::now();
+        let q = cb.query(query).map_err(internal)?;
+        let encoded = map_threads(docs.len(), |i| cb.document(&docs[i]));
+        let mut inputs = vec![q];
+        for (i, d) in encoded.into_iter().enumerate() {
+            let d = d.map_err(internal)?;
+            if d.ids.len() > self.engine.capacity() {
+                return Err(bad(format!(
+                    "document {i}: {} tokens, the context holds {}",
+                    d.ids.len(),
+                    self.engine.capacity()
+                )));
+            }
+            inputs.push(d);
+        }
+        let tokens: usize = inputs.iter().map(|x| x.ids.len()).sum();
+        let refs: Vec<(&[u32], usize)> =
+            inputs.iter().map(|x| (x.ids.as_slice(), x.keys)).collect();
+        let t_tok = t.elapsed().as_secs_f64();
+        let r = self.engine.token_vectors(&refs);
+        let t_eng = t.elapsed().as_secs_f64() - t_tok;
+        self.after_one_shot();
+        let v = r.map_err(internal)?;
+        let mut scored: Vec<(usize, f32)> = (1..v.len())
+            .map(|i| {
+                (
+                    i - 1,
+                    crate::colbert::ColBert::maxsim(&v[0], &v[i], inputs[i].keep.as_deref(), dim),
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let results: Vec<Value> = scored
+            .iter()
+            .take(top_n)
+            .map(|(i, s)| json!({ "index": i, "relevance_score": s }))
+            .collect();
+        eprintln!("[req {id}] rerank (MaxSim): {} documents, {tokens} tokens, {:.3} s (tokenizer {t_tok:.3} s, engine {t_eng:.3} s)", docs.len(), t.elapsed().as_secs_f64());
         let answer = json!({ "model": self.model, "object": "list", "results": results, "usage": { "prompt_tokens": tokens, "total_tokens": tokens } });
         let _ = tx.blocking_send(Out::Message(answer));
         Ok(())

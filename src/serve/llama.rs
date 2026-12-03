@@ -541,3 +541,56 @@ impl Backend for crate::engine::xlmr::XlmrEngine {
         crate::engine::xlmr::XlmrEngine::score_batch(self, inputs).map_err(|e| e.to_string())
     }
 }
+
+/// The bidirectional LFM2 encoder: `/v1/embeddings` of text (LFM2.5-Embedding-350M, the CLS vector)
+/// or `/v1/rerank` by MaxSim (LFM2.5-ColBERT-350M, a vector per token; the inputs and the score
+/// herbert-serve's `colbert.rs`); no chat.
+impl Backend for crate::engine::lfm2enc::Lfm2Enc {
+    fn capacity(&self) -> usize {
+        crate::engine::lfm2enc::Lfm2Enc::capacity(self)
+    }
+    fn pos(&self) -> usize {
+        0
+    }
+    fn reset(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn prefill_until(
+        &mut self,
+        _ids: &[u32],
+        _stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<u32>> {
+        Err(NO_CHAT.into())
+    }
+    fn generate(
+        &mut self,
+        _first: u32,
+        _max_steps: usize,
+        _f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
+    ) -> Result<usize> {
+        Err(NO_CHAT.into())
+    }
+    fn logits(&self) -> &[u16] {
+        &[]
+    }
+    fn embed(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        let mut v = crate::engine::lfm2enc::Lfm2Enc::embed_batch(self, &[ids])
+            .map_err(|e| e.to_string())?;
+        Ok(v.pop().expect("one input"))
+    }
+    fn embedding_dim(&self) -> Option<usize> {
+        crate::engine::lfm2enc::Lfm2Enc::embedding_dim(self)
+    }
+    // The inputs of a request end to end in blocks of `--ctx` rows (each row's conv and attention
+    // within its input), the same bits as one at a time.
+    fn embed_batch(&mut self, inputs: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        crate::engine::lfm2enc::Lfm2Enc::embed_batch(self, inputs).map_err(|e| e.to_string())
+    }
+    // LFM2.5-ColBERT: a vector per token, for herbert-serve's MaxSim (`/v1/rerank`).
+    fn token_vectors(&mut self, inputs: &[(&[u32], usize)]) -> Result<Vec<Vec<f32>>> {
+        crate::engine::lfm2enc::Lfm2Enc::token_vectors(self, inputs).map_err(|e| e.to_string())
+    }
+    fn token_dim(&self) -> Option<usize> {
+        crate::engine::lfm2enc::Lfm2Enc::token_dim(self)
+    }
+}

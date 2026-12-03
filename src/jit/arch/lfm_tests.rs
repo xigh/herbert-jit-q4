@@ -88,6 +88,76 @@ fn short_conv_matches_reference() {
     }
 }
 
+/// The bidirectional short convolution of the LFM2 encoder (x86-64), several inputs end to end in
+/// one block (one and two rows among them, so that a tap reaches past both ends), against
+/// `F.conv1d(padding = taps / 2)` trimmed to each input, written out in f64: `y = C · Σ_j w_j · B[r
+/// + j − taps/2] · x[r + j − taps/2]` over the rows of the input. The kernel rounds once, `y` to
+/// bf16: within half a bf16 step of the f64 value (and the f32 sums' error). `B` holds `B · x`
+/// after.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn short_conv_bidir_matches_f64() {
+    use crate::jit::execution::abi::ShortConvBidirCall;
+    for (width, taps) in [(64usize, 3usize), (48, 4), (32, 1), (16, 2)] {
+        let kernel = Native::short_conv_bidir(width, taps).unwrap();
+        let page = exec(&kernel.bytes);
+        let run: Task<ShortConvBidirCall> = unsafe { std::mem::transmute(page.as_ptr()) };
+        let mut seed = 11u64 + (width * taps) as u64;
+        let w: Vec<u16> = (0..width * taps).map(|_| bf16(rng(&mut seed))).collect();
+        let tapped: Vec<u16> = (0..width / 16)
+            .flat_map(|b| (0..taps).flat_map(move |j| (0..16).map(move |l| (b, j, l))))
+            .map(|(b, j, l)| w[(b * 16 + l) * taps + j])
+            .collect();
+        let lens = [5usize, 1, 2, 9, 1, 3];
+        let rows: usize = lens.iter().sum();
+        let mut bounds = Vec::with_capacity(2 * rows);
+        for &n in &lens {
+            for p in 0..n {
+                bounds.extend([p as u32, n as u32]);
+            }
+        }
+        let gen =
+            |seed: &mut u64| -> Vec<f32> { (0..rows * width).map(|_| rng(seed) * 3.0).collect() };
+        let (b0, c, x) = (gen(&mut seed), gen(&mut seed), gen(&mut seed));
+        let mut b = b0.clone();
+        let mut out = vec![0u16; rows * width];
+        let call = ShortConvBidirCall {
+            b: b.as_mut_ptr(),
+            c: c.as_ptr(),
+            x: x.as_ptr(),
+            weights: tapped.as_ptr(),
+            bounds: bounds.as_ptr(),
+            output: out.as_mut_ptr(),
+            rows: &rows,
+        };
+        for t in 0..width / 16 {
+            unsafe { run(&call, t) };
+        }
+        let mut start = 0usize;
+        for &n in &lens {
+            for p in 0..n {
+                let r = start + p;
+                for ch in 0..width {
+                    let mut acc = 0f64;
+                    for j in 0..taps {
+                        let q = p as i64 + j as i64 - (taps / 2) as i64;
+                        if q >= 0 && (q as usize) < n {
+                            let i = (start + q as usize) * width + ch;
+                            acc += f(w[ch * taps + j]) as f64 * (b0[i] as f64 * x[i] as f64);
+                        }
+                    }
+                    let want = c[r * width + ch] as f64 * acc;
+                    let got = f(out[r * width + ch]) as f64;
+                    let step = want.abs() / 256.0;
+                    assert!((got - want).abs() <= step * 1.001 + 1e-6, "width {width} taps {taps} input of {n} row {p} channel {ch}: {got} vs {want}");
+                    assert_eq!(b[r * width + ch], b0[r * width + ch] * x[r * width + ch]);
+                }
+            }
+            start += n;
+        }
+    }
+}
+
 /// `Lfm2MoeTopKRouter`: `s = bf16(σ(score))`, the `top_k` best of `s + bias` (the lowest expert on
 /// a tie), their `s` divided by `bf16(bf16(Σs) + 1e-6)` (`norm`), times the scale, each step
 /// rounded; the slots in increasing expert order.

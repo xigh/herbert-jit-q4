@@ -361,6 +361,9 @@ impl KernelSet for X86 {
     fn short_conv(width: usize, taps: usize) -> Kernel {
         execution::short_conv::short_conv(width, taps)
     }
+    fn short_conv_bidir(width: usize, taps: usize) -> Kernel {
+        execution::short_conv::short_conv_bidir(width, taps)
+    }
     fn head_gate(heads: usize, head_dim: usize) -> Kernel {
         execution::short_conv::head_gate(heads, head_dim)
     }

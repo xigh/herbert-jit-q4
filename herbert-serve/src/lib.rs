@@ -17,6 +17,7 @@
 
 pub mod audio;
 pub mod backend;
+pub mod colbert;
 pub mod image;
 pub mod prefix;
 pub mod qwen3;
