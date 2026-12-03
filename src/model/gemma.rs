@@ -753,6 +753,7 @@ pub fn load_model(
                 up_proj: mat(&mut p, "up_proj")?,
                 down_proj: mat(&mut p, "down_proj")?,
                 intermediate_size,
+                act_params: crate::core::avec::AVec::from_vec(Vec::new()),
             },
             gemma: Some(gemma),
             qwen_moe: None,

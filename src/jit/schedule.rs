@@ -84,6 +84,9 @@ pub struct ModelShape {
     /// or explosion — hence a shape field, which selects **all** norm kernels
     /// at once.
     pub norm_plus_one: bool,
+    /// Nemotron's `LayerNorm1P` for every norm of the model (`(x − μ)·rsqrt(σ² + ε)·(1 + g) + b`,
+    /// the weight vectors `2·dim` long, `g` then `b`); wins over [`Self::norm_plus_one`].
+    pub layer_norm_1p: bool,
     /// Explicit attention **scale** of the model, when it imposes one.
     ///
     /// `None` = the `1/√head_dim` convention. Gemma4 enforces one (it equals
@@ -643,6 +646,18 @@ pub enum Activation {
     SwiGlu,
     /// `½·g·(1 + tanh(z)) · u` — Gemma4.
     GeluTanh,
+    /// Apertus: `xielu(u)`, no gate (`LayerWeights::w_gate` empty), its four parameters in
+    /// `LayerWeights::act_params`.
+    Xielu,
+    /// Nemotron: `max(u, 0)²`, no gate.
+    Relu2,
+}
+
+impl Activation {
+    /// The MLP is `down(act(up(x)))`, without `gate_proj`.
+    pub fn ungated(self) -> bool {
+        matches!(self, Activation::Xielu | Activation::Relu2)
+    }
 }
 
 /// The weights of a GatedDeltaNet mixer, borrowed.
@@ -807,6 +822,8 @@ pub struct LayerWeights<'a> {
     pub w_down: &'a [u16],
     /// The MLP activation **of this layer**.
     pub activation: Activation,
+    /// [`Activation::Xielu`]: `[αp, αn, β, ε]` (f32, read broadcast); empty elsewhere.
+    pub act_params: &'a [f32],
     /// Internal dimension of the MLP **of this layer**.
     ///
     /// May differ from one layer to another (Gemma4-E2B: 6144 then 12288). The

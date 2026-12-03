@@ -88,7 +88,9 @@ impl Scheduler {
         // A single norm convention choice for **all** norms in the model:
         // this is what `norm_plus_one` guarantees, and this is what prevents
         // processing only a part of them.
-        let norm_op = if shape.norm_plus_one {
+        let norm_op = if shape.layer_norm_1p {
+            ElemOp::LayerNorm1P
+        } else if shape.norm_plus_one {
             ElemOp::RmsNormGemma
         } else {
             ElemOp::RmsNorm
@@ -225,6 +227,8 @@ impl Scheduler {
                     let op = match act {
                         Activation::SwiGlu => ElemOp::SwiGlu,
                         Activation::GeluTanh => ElemOp::GeluTanh,
+                        Activation::Xielu => ElemOp::Xielu,
+                        Activation::Relu2 => ElemOp::Relu2,
                     };
                     v.push((act, dim, need(op, dim)?));
                 }

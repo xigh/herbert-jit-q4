@@ -171,4 +171,7 @@ pub struct Mlp {
     /// `[hidden, intermediate]`.
     pub down_proj: PackedBf16R16Weight,
     pub intermediate_size: usize,
+    /// Apertus's xIELU: `[αp, αn, β, ε]` f32 (`αp = softplus(alpha_p)`, `αn = β +
+    /// softplus(alpha_n)`); empty elsewhere.
+    pub act_params: crate::core::avec::AVec<f32>,
 }

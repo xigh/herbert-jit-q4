@@ -417,6 +417,13 @@ pub fn emit(spec: &ElemSpec) -> Result<Vec<u8>> {
                 spec.op.name()
             )))
         }
+        // Apertus's and Nemotron's kernels are emitted for x86-64 only.
+        ElemOp::Xielu | ElemOp::Relu2 | ElemOp::LayerNorm1P => {
+            return Err(crate::core::error::HerbertError::Backend(format!(
+                "aarch64: elem {} is not emitted",
+                spec.op.name()
+            )));
+        }
         // ── y = (x − μ) · rsqrt(σ² + ε) · g + b ─────────────────────────
         // x0 = x, x1 = w (`g` then `b`), x2 = y, s0 = eps. Three passes over the
         // row: Σx, Σ(x − μ)², the output; μ in v30, 1/σ in v29, eps in s31.

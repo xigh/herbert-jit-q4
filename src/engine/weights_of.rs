@@ -63,11 +63,8 @@ pub fn layer_weights<'a>(
                 wk: attn.map(|a| &a.k_proj.data_r16[..]).unwrap_or(EMPTY),
                 wv: attn.map(|a| &a.v_proj.data_r16[..]).unwrap_or(EMPTY),
                 wo: attn.map(|a| &a.o_proj.data_r16[..]).unwrap_or(EMPTY),
-                activation: if model.config.gemma.is_some() {
-                    crate::jit::Activation::GeluTanh
-                } else {
-                    crate::jit::Activation::SwiGlu
-                },
+                activation: crate::engine::geometry::activation_of(&model.config),
+                act_params: &mlp.act_params,
                 intermediate: mlp.intermediate_size,
                 n_kv_heads: attn.map(|a| a.num_kv_heads),
                 head_dim: attn.map_or(model.config.head_dim, |a| a.head_dim),

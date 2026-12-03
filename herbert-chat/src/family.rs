@@ -38,6 +38,17 @@ pub enum Family {
     /// `/no_think`, or `enable_thinking`), `<think>…</think>`, a call in JSON between
     /// `<tool_call>` and `</tool_call>`.
     Smol,
+    /// Apertus (`apertus`): its own turns (`<SPECIAL_61>` … `<SPECIAL_68>`), a call as a JSON list
+    /// `[{"NAME": ARGS}]` between `<SPECIAL_71>` and `<SPECIAL_72>`, its outputs written by the
+    /// client in the same assistant turn (the turn ends at `<SPECIAL_72>` too). The template
+    /// is herbert-chat's (`templates/apertus.jinja`): the checkpoint's reads neither `tools`
+    /// nor a `tool` message.
+    Apertus,
+    /// The ChatML models without a family of their own (`llama`: MiniCPM5, baguettotron;
+    /// `nemotron`: Luciole): `<|im_start|>…<|im_end|>`, `<think>…</think>` when the tokenizer
+    /// has them, a call in JSON (Hermes) between `<tool_call>` and `</tool_call>` when it has
+    /// them, MiniCPM5's `<function name=…>` read in the content at the end.
+    Chatml,
 }
 
 impl Family {
@@ -50,7 +61,15 @@ impl Family {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null);
-        match config["model_type"].as_str() {
+        // MiniCPM-V 4.7: a Qwen3.5 text model under `text_config` (`qwen3_5_text`), the root
+        // `minicpmv4_7`.
+        let model_type = match config["model_type"].as_str() {
+            Some(t) if t.starts_with("minicpmv") => config["text_config"]["model_type"].as_str(),
+            t => t,
+        };
+        match model_type {
+            Some("apertus") => Family::Apertus,
+            Some("llama" | "nemotron") => Family::Chatml,
             // Qwen3 (Chocolatine 2 among its fine-tunes) speaks as Qwen3.5: the same markers, its
             // calls in JSON.
             Some(t) if t.starts_with("qwen3_5") || t == "qwen3" => Family::Qwen,
@@ -79,6 +98,8 @@ impl Family {
             Family::Lfm2 => "lfm2",
             Family::Lfm3 => "lfm3",
             Family::Smol => "smollm3",
+            Family::Apertus => "apertus",
+            Family::Chatml => "chatml",
         }
     }
 
@@ -97,6 +118,8 @@ impl Family {
             Family::Mistral => ("<s>", "</s>"),
             Family::Lfm2 | Family::Lfm3 => ("<|startoftext|>", "<|im_end|>"),
             Family::Smol => ("<|begin_of_text|>", "<|im_end|>"),
+            Family::Apertus => ("<s>", "<SPECIAL_68>"),
+            Family::Chatml => ("", "<|im_end|>"),
         }
     }
 }
@@ -209,6 +232,59 @@ impl Dialect {
                 Dialect {
                     family,
                     stops: vec![id("<|im_end|>")?, id("<|end_of_text|>")?],
+                    markers: Some(markers),
+                }
+            }
+            Family::Apertus => {
+                // The inner block (`<SPECIAL_69>` … `<SPECIAL_70>`) is its thinking; the turn ends
+                // at `<SPECIAL_68>`, and at `<SPECIAL_72>` after a call (the
+                // outputs are the client's to write).
+                let markers = qwen::Markers {
+                    think_open: id("<SPECIAL_69>")?,
+                    think_close: id("<SPECIAL_70>")?,
+                    call_open: id("<SPECIAL_71>")?,
+                    call_close: id("<SPECIAL_72>")?,
+                };
+                Dialect {
+                    family,
+                    stops: vec![id("<SPECIAL_68>")?, id("<SPECIAL_72>")?],
+                    markers: Some(markers),
+                }
+            }
+            Family::Chatml => {
+                let or_none = |s: &str| tokenizer.token_to_id(s).unwrap_or(u32::MAX);
+                // MiniCPM5 writes its calls `<function name="NAME"><param
+                // name="KEY">VALUE</param></function>`, its `<function`,
+                // `</function>` and `<param` single tokens; the others Hermes'
+                // `<tool_call>{json}</tool_call>`.
+                let minicpm = tokenizer.token_to_id("<param").is_some()
+                    && tokenizer.token_to_id("<function").is_some();
+                let (call_open, call_close) = if minicpm {
+                    (or_none("<function"), or_none("</function>"))
+                } else {
+                    (or_none("<tool_call>"), or_none("</tool_call>"))
+                };
+                let markers = qwen::Markers {
+                    think_open: or_none("<think>"),
+                    think_close: or_none("</think>"),
+                    call_open,
+                    call_close,
+                };
+                // The end of the turn, and the end-of-text tokens of the tokenizer (the
+                // checkpoints' `eos_token_id`).
+                let mut stops = vec![id("<|im_end|>")?];
+                for e in eos.iter().copied().chain(
+                    ["</s>", "<|endoftext|>", "<|end_of_text|>"]
+                        .iter()
+                        .filter_map(|t| tokenizer.token_to_id(t)),
+                ) {
+                    if !stops.contains(&e) {
+                        stops.push(e);
+                    }
+                }
+                Dialect {
+                    family,
+                    stops,
                     markers: Some(markers),
                 }
             }

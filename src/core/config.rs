@@ -38,6 +38,9 @@ use std::path::Path;
 pub enum NormType {
     RMSNorm,
     GemmaRMSNorm,
+    /// Nemotron's `LayerNorm1P` (Luciole): `(x − μ) · rsqrt(σ² + ε) · (1 + w) + b`, the bias
+    /// stored after the weight in one `2·dim` vector.
+    LayerNorm1P,
 }
 
 /// What a layer's mixer is.
@@ -359,7 +362,26 @@ impl Config {
     /// Reads `config.json`.
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        Self::from_json(&content)
+        let mut config = Self::from_json(&content)?;
+        // `HERBERT_MAX_POSITIONS=N`: RoPE tables of `N` positions when the checkpoint declares
+        // fewer (Apertus v1.1 1.5B: 4 096, baguettotron: 2 048), so that `--ctx` may go
+        // past the trained context. The frequencies are the checkpoint's, unscaled: the
+        // positions beyond are an extrapolation, said in the log.
+        if let Some(n) = std::env::var("HERBERT_MAX_POSITIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if n > config.max_position_embeddings {
+                eprintln!("[config] HERBERT_MAX_POSITIONS: RoPE tables of {n} positions, past the {} the checkpoint declares (unscaled extrapolation)", config.max_position_embeddings);
+                config.max_position_embeddings = n;
+            }
+        }
+        Ok(config)
+    }
+
+    /// The MLP is `down(act(up(x)))`, no `gate_proj`: Apertus (xIELU) and Nemotron (squared ReLU).
+    pub fn mlp_ungated(&self) -> bool {
+        matches!(self.hidden_act.as_str(), "xielu" | "relu2")
     }
 
     /// Parses the JSON text. The text fields may sit at the top level or under
@@ -389,7 +411,15 @@ impl Config {
         }
         if matches!(
             model_type.as_str(),
-            "qwen2" | "qwen3" | "smollm3" | "qwen3_moe" | "qwen3_vl_moe" | "qwen3_vl_moe_text"
+            "qwen2"
+                | "qwen3"
+                | "smollm3"
+                | "llama"
+                | "apertus"
+                | "nemotron"
+                | "qwen3_moe"
+                | "qwen3_vl_moe"
+                | "qwen3_vl_moe_text"
         ) {
             return Self::from_qwen2(&root, text, model_type);
         }
@@ -413,7 +443,7 @@ impl Config {
             .contains(&model_type.as_str())
         {
             return Err(HerbertError::Config(format!(
-                "model_type {model_type:?}: this engine serves qwen3_5 and qwen3_5_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl (text), qwen3_vl_moe (text), smollm3, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
+                "model_type {model_type:?}: this engine serves qwen3_5 and qwen3_5_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl (text), qwen3_vl_moe (text), smollm3, llama, apertus, nemotron, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
             )));
         }
         let head_dim = usize_of("head_dim")?;
@@ -771,6 +801,41 @@ impl Config {
                 "config.json: {model_type} with attention_bias or mlp_bias is not served"
             )));
         }
+        // A scaled RoPE (Llama 3's, YaRN…) is not read on this path: refused rather than computed
+        // as the plain one.
+        let rope = root.get("rope_parameters");
+        for r in [root.get("rope_scaling"), rope] {
+            if let Some(t) = r.and_then(|r| r.get("rope_type")).and_then(Value::as_str) {
+                // Qwen3-VL's multimodal RoPE (`mrope` with its `mrope_section`) is read below.
+                if t != "default"
+                    && !(t == "mrope" && r.is_some_and(|r| r.get("mrope_section").is_some()))
+                {
+                    return Err(HerbertError::Config(format!(
+                        "config.json: {model_type} with rope_type {t:?} is not served"
+                    )));
+                }
+            }
+        }
+        // The activation of the MLP: SwiGLU everywhere, Apertus's xIELU and Nemotron's squared ReLU
+        // (both ungated).
+        let hidden_act = root
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .unwrap_or("silu")
+            .to_string();
+        let expected = match model_type.as_str() {
+            "apertus" => "xielu",
+            "nemotron" => "relu2",
+            _ => "silu",
+        };
+        if hidden_act != expected {
+            return Err(HerbertError::Config(format!("config.json: {model_type} with hidden_act {hidden_act:?} is not served ({expected:?} expected)")));
+        }
+        if model_type == "apertus" && root.get("post_norm").and_then(Value::as_bool) == Some(true) {
+            return Err(HerbertError::Config(
+                "config.json: apertus with post_norm is not served".into(),
+            ));
+        }
         let hidden_size = usize_of("hidden_size")?;
         let num_attention_heads = usize_of("num_attention_heads")?;
         let head_dim = usize_of("head_dim").unwrap_or(hidden_size / num_attention_heads.max(1));
@@ -787,8 +852,9 @@ impl Config {
             ));
         }
         let vl = model_type.starts_with("qwen3_vl_moe");
+        // Qwen3 and Apertus norm each query and key head (`w · rms(x)`, before the RoPE).
         let (qk_norm, qkv_bias) = (
-            model_type == "qwen3" || model_type == "qwen3_moe" || vl,
+            model_type == "qwen3" || model_type == "qwen3_moe" || model_type == "apertus" || vl,
             model_type == "qwen2",
         );
         let qwen_moe = if model_type == "qwen3_moe" || vl {
@@ -865,6 +931,28 @@ impl Config {
         } else {
             None
         };
+        // Nemotron rotates the first `partial_rotary_factor · head_dim` dimensions of each head
+        // (`rotate_half` on them).
+        let partial = root
+            .get("partial_rotary_factor")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let rotary_ndims = (head_dim as f64 * partial).round() as usize;
+        let rope_theta = root
+            .get("rope_theta")
+            .or_else(|| rope.and_then(|r| r.get("rope_theta")))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| missing("rope_theta"))? as f32;
+        let eps = root
+            .get("rms_norm_eps")
+            .or_else(|| root.get("norm_eps"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1e-6) as f32;
+        let norm_type = if model_type == "nemotron" {
+            NormType::LayerNorm1P
+        } else {
+            NormType::RMSNorm
+        };
         let config = Config {
             model_type,
             vocab_size: usize_of("vocab_size")?,
@@ -878,27 +966,16 @@ impl Config {
             } else {
                 usize_of("intermediate_size")?
             },
-            rms_norm_eps: root
-                .get("rms_norm_eps")
-                .and_then(Value::as_f64)
-                .unwrap_or(1e-6) as f32,
-            norm_type: NormType::RMSNorm,
-            rope_theta: root
-                .get("rope_theta")
-                .or_else(|| rope.and_then(|r| r.get("rope_theta")))
-                .and_then(Value::as_f64)
-                .ok_or_else(|| missing("rope_theta"))? as f32,
-            rotary_ndims: head_dim,
+            rms_norm_eps: eps,
+            norm_type,
+            rope_theta,
+            rotary_ndims,
             max_position_embeddings: usize_of("max_position_embeddings")?,
             tie_word_embeddings: root
                 .get("tie_word_embeddings")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            hidden_act: root
-                .get("hidden_act")
-                .and_then(Value::as_str)
-                .unwrap_or("silu")
-                .to_string(),
+            hidden_act,
             attn_output_gate: false,
             qk_norm,
             qkv_bias,

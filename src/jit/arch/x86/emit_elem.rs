@@ -784,7 +784,8 @@ pub(crate) mod x86 {
             // rdi = x, rsi = w (`g` then `b`, `dim` each), rdx = y, xmm0 = eps.
             // Three passes over the row: Σx, then Σ(x − μ)² (the variance about
             // the mean, as torch's LayerNorm), then the output.
-            ElemOp::LayerNorm => {
+            ElemOp::LayerNorm | ElemOp::LayerNorm1P => {
+                let plus_one = spec.op == ElemOp::LayerNorm1P;
                 asm.vmovd(r10d, XMM[0])?;
                 let n_acc = 4.min(2 * nb);
                 let acc = f.low_run(n_acc, "ln:chains of the sums")?;
@@ -851,6 +852,9 @@ pub(crate) mod x86 {
                 let gw = f.any("ln:g widened")?;
                 let bw = f.any("ln:b widened")?;
                 let out = f.run(2, "ln:output halves")?;
+                // `LayerNorm1P`: `1 + g`, the one added in f32 after the widening.
+                let one1p = f.any("ln:1.0")?;
+                bcast_imm(&mut asm, one1p, 1.0f32.to_bits())?;
                 let boff = (spec.dim * 2) as i32;
                 for c in 0..nb {
                     let o = (c * 64) as i32;
@@ -861,6 +865,9 @@ pub(crate) mod x86 {
                         widen_half(&mut asm, xw, xb, half)?;
                         widen_half(&mut asm, gw, gb, half)?;
                         widen_half(&mut asm, bw, bb, half)?;
+                        if plus_one {
+                            asm.vaddps(ZMM[gw.idx()], ZMM[gw.idx()], ZMM[one1p.idx()])?;
+                        }
                         asm.vsubps(ZMM[xw.idx()], ZMM[xw.idx()], ZMM[mu.idx()])?;
                         asm.vmulps(ZMM[xw.idx()], ZMM[xw.idx()], ZMM[inv.idx()])?;
                         asm.vfmadd213ps(ZMM[xw.idx()], ZMM[gw.idx()], ZMM[bw.idx()])?;
@@ -1034,6 +1041,156 @@ pub(crate) mod x86 {
                     )?;
                     store_block(&mut asm, zmmword_ptr(rdx + o), out[0], c == nb)?;
                 }
+            }
+
+            // ── Apertus's xIELU and Nemotron's squared ReLU, ungated ──────
+            //
+            // rdi = x, rsi = p (xIELU: `[αp, αn, β, ε]` f32; unread by the squared ReLU), rdx = y.
+            // xIELU: `pos = (αp·x + β)·x`, `neg = (exp(min(x, ε)) − 1 − x)·αn + β·x`, `y = x > 0 ?
+            // pos : neg`. The argument of the exponential is never above `ε < 0`: the
+            // lower bound of `exp_inline` is the only one.
+            ElemOp::Xielu | ElemOp::Relu2 => {
+                let xielu = spec.op == ElemOp::Xielu;
+                let k = ExpConsts::alloc(&mut f)?;
+                let ap = f.high("xielu:αp")?;
+                let an = f.high("xielu:αn")?;
+                let be = f.high("xielu:β")?;
+                let ep = f.high("xielu:ε")?;
+                let zero = f.high("xielu:0")?;
+                let xb = f.any("xielu:block of x")?;
+                let g = f.any("xielu:x widened")?;
+                let t = f.any("xielu:positive branch")?;
+                let m = f.any("xielu:negative branch")?;
+                let te = f.run(3, "xielu:exp temporaries")?;
+                let out = f.run(2, "xielu:output halves")?;
+                // The series of `expm1` near zero (`1/2 … 1/5040`), `¼`, and the mask of `|·|`,
+                // under `rsp`, read broadcast.
+                const SERIES: [f32; 6] = [
+                    0.5,
+                    1.0 / 6.0,
+                    1.0 / 24.0,
+                    1.0 / 120.0,
+                    1.0 / 720.0,
+                    1.0 / 5040.0,
+                ];
+                let sr = f.any("xielu:expm1 by its series")?;
+                let am = f.any("xielu:|m|")?;
+                asm.sub(rsp, 64)?;
+                for (i, c) in SERIES.iter().enumerate() {
+                    asm.mov(dword_ptr(rsp + (4 * i) as i32), c.to_bits())?;
+                }
+                asm.mov(dword_ptr(rsp + 24), 0.25f32.to_bits())?;
+                asm.mov(dword_ptr(rsp + 28), 0x7FFF_FFFFu32)?;
+                asm.mov(dword_ptr(rsp + 32), 0.693_359_4f32.to_bits())?;
+                asm.mov(dword_ptr(rsp + 36), (-2.121_944_4e-4f32).to_bits())?;
+                asm.mov(dword_ptr(rsp + 40), 1.0f32.to_bits())?;
+                if xielu {
+                    load_exp_constants(&mut asm, &k)?;
+                    asm.vbroadcastss(ZMM[ap.idx()], dword_ptr(rsi))?;
+                    asm.vbroadcastss(ZMM[an.idx()], dword_ptr(rsi + 4))?;
+                    asm.vbroadcastss(ZMM[be.idx()], dword_ptr(rsi + 8))?;
+                    asm.vbroadcastss(ZMM[ep.idx()], dword_ptr(rsi + 12))?;
+                }
+                asm.vpxord(ZMM[zero.idx()], ZMM[zero.idx()], ZMM[zero.idx()])?;
+                let block = |asm: &mut CodeAssembler,
+                             px: AsmRegister64,
+                             py: AsmRegister64,
+                             o: i32|
+                 -> std::result::Result<(), IcedError> {
+                    asm.vmovdqu16(ZMM[xb.idx()], zmmword_ptr(px + o))?;
+                    for half in 0..2 {
+                        widen_half(asm, g, xb, half)?;
+                        if xielu {
+                            // pos = (αp·x + β)·x
+                            asm.vmovaps(ZMM[t.idx()], ZMM[g.idx()])?;
+                            asm.vfmadd213ps(ZMM[t.idx()], ZMM[ap.idx()], ZMM[be.idx()])?;
+                            asm.vmulps(ZMM[t.idx()], ZMM[t.idx()], ZMM[g.idx()])?;
+                            // neg = (exp(min(x, ε)) − 1 − x)·αn + β·x
+                            asm.vminps(ZMM[m.idx()], ZMM[g.idx()], ZMM[ep.idx()])?;
+                            // expm1(m): its series where |m| < ¼ (no cancellation near zero),
+                            // exp(m) − 1 elsewhere.
+                            asm.vbroadcastss(ZMM[sr.idx()], dword_ptr(rsp + 20))?;
+                            for i in (0..5).rev() {
+                                asm.vfmadd213ps(
+                                    ZMM[sr.idx()],
+                                    ZMM[m.idx()],
+                                    dword_bcst(rsp + (4 * i) as i32),
+                                )?;
+                            }
+                            asm.vmulps(ZMM[sr.idx()], ZMM[sr.idx()], ZMM[m.idx()])?;
+                            asm.vfmadd213ps(ZMM[sr.idx()], ZMM[m.idx()], ZMM[m.idx()])?;
+                            asm.vpandd(ZMM[am.idx()], ZMM[m.idx()], dword_bcst(rsp + 28))?;
+                            asm.vcmpps(k2, ZMM[am.idx()], dword_bcst(rsp + 24), 0x11u32)?;
+                            // exp(m) to an ulp or two (the cancellation near x ≈ −2 wants it): k =
+                            // round(m·log2 e), r = m − k·ln 2 in two
+                            // parts, e^r by its Taylor series to r⁷.
+                            let (kf, r, ki) = (te[0].idx(), te[1].idx(), te[2].idx());
+                            asm.vmaxps(ZMM[m.idx()], ZMM[m.idx()], ZMM[k.neg87.idx()])?;
+                            asm.vmulps(ZMM[kf], ZMM[m.idx()], ZMM[k.log2e.idx()])?;
+                            asm.vrndscaleps(ZMM[kf], ZMM[kf], 0)?;
+                            asm.vmovaps(ZMM[r], ZMM[m.idx()])?;
+                            asm.vfnmadd231ps(ZMM[r], ZMM[kf], dword_bcst(rsp + 32))?;
+                            asm.vfnmadd231ps(ZMM[r], ZMM[kf], dword_bcst(rsp + 36))?;
+                            asm.vbroadcastss(ZMM[m.idx()], dword_ptr(rsp + 20))?;
+                            for i in (0..5).rev() {
+                                asm.vfmadd213ps(
+                                    ZMM[m.idx()],
+                                    ZMM[r],
+                                    dword_bcst(rsp + (4 * i) as i32),
+                                )?;
+                            }
+                            asm.vfmadd213ps(ZMM[m.idx()], ZMM[r], dword_bcst(rsp + 40))?;
+                            asm.vfmadd213ps(ZMM[m.idx()], ZMM[r], dword_bcst(rsp + 40))?;
+                            asm.vcvtps2dq(ZMM[ki], ZMM[kf])?;
+                            asm.vpslld(ZMM[ki], ZMM[ki], 23u32)?;
+                            asm.vpaddd(ZMM[ki], ZMM[ki], ZMM[k.one.idx()])?;
+                            asm.vmulps(ZMM[m.idx()], ZMM[m.idx()], ZMM[ki])?;
+                            asm.vsubps(ZMM[m.idx()], ZMM[m.idx()], dword_bcst(rsp + 40))?;
+                            asm.vblendmps(ZMM[m.idx()].k2(), ZMM[m.idx()], ZMM[sr.idx()])?;
+                            asm.vsubps(ZMM[m.idx()], ZMM[m.idx()], ZMM[g.idx()])?;
+                            asm.vmulps(ZMM[m.idx()], ZMM[m.idx()], ZMM[an.idx()])?;
+                            asm.vfmadd231ps(ZMM[m.idx()], ZMM[g.idx()], ZMM[be.idx()])?;
+                            // x > 0 (ordered, quiet): the positive branch.
+                            asm.vcmpps(k1, ZMM[g.idx()], ZMM[zero.idx()], 0x1Eu32)?;
+                            asm.vblendmps(ZMM[m.idx()].k1(), ZMM[m.idx()], ZMM[t.idx()])?;
+                        } else {
+                            asm.vmaxps(ZMM[m.idx()], ZMM[g.idx()], ZMM[zero.idx()])?;
+                            asm.vmulps(ZMM[m.idx()], ZMM[m.idx()], ZMM[m.idx()])?;
+                        }
+                        asm.vcvtneps2bf16(YMM[out[half].y_evex()], ZMM[m.idx()])?;
+                    }
+                    asm.vinserti64x4(
+                        ZMM[out[0].idx()],
+                        ZMM[out[0].idx()],
+                        YMM[out[1].y_evex()],
+                        1,
+                    )?;
+                    asm.vmovdqu16(zmmword_ptr(py + o), ZMM[out[0].idx()])?;
+                    Ok(())
+                };
+                match unroll {
+                    None => {
+                        for c in 0..nb {
+                            block(&mut asm, rdi, rdx, (c * 64) as i32)?;
+                        }
+                    }
+                    Some(unroll) => {
+                        asm.mov(rcx, rdi)?;
+                        asm.mov(r9, rdx)?;
+                        asm.mov(r11d, (nb / unroll) as u32)?;
+                        let mut top = asm.create_label();
+                        asm.set_label(&mut top)?;
+                        for j in 0..unroll {
+                            block(&mut asm, rcx, r9, (j * 64) as i32)?;
+                        }
+                        let step = (unroll * 64) as i32;
+                        asm.add(rcx, step)?;
+                        asm.add(r9, step)?;
+                        asm.dec(r11d)?;
+                        asm.jnz(top)?;
+                    }
+                }
+                asm.add(rsp, 64)?;
             }
 
             // ── y = min(max(x, lo), hi) ───────────────────────────────────

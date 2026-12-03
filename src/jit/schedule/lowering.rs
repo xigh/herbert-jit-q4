@@ -1749,27 +1749,71 @@ impl Scheduler {
             team,
         )?;
         if let Some(activation) = &activation {
-            projections(
-                builder,
-                xn,
-                &[
-                    Projection {
-                        weights: w.w_gate,
-                        output: gate,
-                        n: inter,
-                    },
-                    Projection {
+            if w.activation.ungated() {
+                // Apertus (xIELU) and Nemotron (squared ReLU): `down(act(up(xn)))`. The activation
+                // reads `up` and writes `gate`; its second operand is xIELU's four
+                // parameters (a row stride of zero), unread by the squared ReLU,
+                // which gets `up` itself.
+                if w.activation == Activation::Xielu && w.act_params.len() < 4 {
+                    return Err(ExecutionError("mounted xIELU parameters missing".into()));
+                }
+                projections(
+                    builder,
+                    xn,
+                    &[Projection {
                         weights: w.w_up,
                         output: up,
                         n: inter,
-                    },
-                ],
-                hidden,
-                workers,
-                par_m1,
-                Pack::Into(packed),
-            )?;
-            binary(builder, activation, gate, up, inter, (workers, 1))?;
+                    }],
+                    hidden,
+                    workers,
+                    par_m1,
+                    Pack::Into(packed),
+                )?;
+                up.check(builder.batch, inter)?;
+                gate.check(builder.batch, inter)?;
+                let params = if w.activation == Activation::Xielu {
+                    w.act_params.as_ptr() as u64
+                } else {
+                    up.ptr as u64
+                };
+                builder.label("mlp-activation-ungated");
+                builder.rows(
+                    Native::elementary(activation)?,
+                    binding(
+                        &[
+                            (up.ptr as u64, inter * 2),
+                            (params, 0),
+                            (gate.ptr as u64, inter * 2),
+                        ],
+                        &[],
+                    ),
+                    workers,
+                    1,
+                )?;
+            } else {
+                projections(
+                    builder,
+                    xn,
+                    &[
+                        Projection {
+                            weights: w.w_gate,
+                            output: gate,
+                            n: inter,
+                        },
+                        Projection {
+                            weights: w.w_up,
+                            output: up,
+                            n: inter,
+                        },
+                    ],
+                    hidden,
+                    workers,
+                    par_m1,
+                    Pack::Into(packed),
+                )?;
+                binary(builder, activation, gate, up, inter, (workers, 1))?;
+            }
             projections(
                 builder,
                 gate,

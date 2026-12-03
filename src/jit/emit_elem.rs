@@ -13,6 +13,9 @@
 //! | [`ElemOp::Standardize`] | the standardized soft tokens (26B-A4B) | `y = (x · r − b) · c` |
 //! | [`ElemOp::LayerNorm`] | the norms of XLM-RoBERTa | `y = (x − μ) · rsqrt(σ² + ε) · g + b` |
 //! | [`ElemOp::GeluErf`] | the MLP of XLM-RoBERTa | `y = g · Φ(g) · up` |
+//! | [`ElemOp::Xielu`] | the MLP of Apertus | `y = αp·x² + β·x` (x > 0), `(expm1(min(x, ε)) − x)·αn + β·x` |
+//! | [`ElemOp::Relu2`] | the MLP of Nemotron | `y = max(x, 0)²` |
+//! | [`ElemOp::LayerNorm1P`] | the norms of Nemotron | `y = (x − μ) · rsqrt(σ² + ε) · (1 + g) + b` |
 //! | [`ElemOp::DepthwiseRows`] | the light convolution of the Gemma 4 audio tower | `y = bf16(Σᵣ x[r] · w[r])` |
 //! | [`ElemOp::LocalAttention`] | the attention of the Gemma 4 audio tower | `softmax(cap·tanh((q'·k'ᵃ + q'·relᵃ)/cap)) · v` |
 //!
@@ -176,6 +179,20 @@ pub enum ElemOp {
     /// `erfc(a) = t·exp(−a² + P(t))`, `P` of degree 9, the exponential of the
     /// other kernels. ABI: that of [`ElemOp::GeluTanh`].
     GeluErf,
+    /// Apertus's xIELU (`XIELUActivation`, transformers' Python path), ungated: with `p = [αp, αn,
+    /// β, ε]` four f32 (`αp = softplus(alpha_p)`, `αn = β + softplus(alpha_n)`, computed at
+    /// load), `y = αp·x² + β·x` where `x > 0`, `(exp(min(x, ε)) − 1 − x)·αn + β·x` elsewhere.
+    ///
+    /// ABI: that of [`ElemOp::SwiGlu`], `fn(x, p, y)`, `p` pointing at the four f32 (read
+    /// broadcast, the same for every row: a row stride of zero).
+    Xielu,
+    /// Nemotron's squared ReLU (`relu2`), ungated: `y = max(x, 0)²`. ABI: `fn(x, _, y)`, the
+    /// second operand unread.
+    Relu2,
+    /// Nemotron's `LayerNorm1P`: [`ElemOp::LayerNorm`] with `(1 + g)` in place of `g`, the `+ 1`
+    /// in f32 after the widening (as [`ElemOp::RmsNormGemma`] does). ABI: that of
+    /// [`ElemOp::LayerNorm`], `w` = `g` then `b`.
+    LayerNorm1P,
     /// `y[i] = bf16(Σ_{r<taps} x[r·dim + i] · w[r·dim + i])`, the products fused in row order from
     /// zero — the causal depthwise convolution of the light convolution of the Gemma 4 audio tower
     /// (after its GLU): `x` points at the first of `taps` consecutive rows (the output row's frame
@@ -237,6 +254,9 @@ impl ElemOp {
             ElemOp::Standardize => "standardize",
             ElemOp::LayerNorm => "layernorm",
             ElemOp::GeluErf => "gelu_erf",
+            ElemOp::Xielu => "xielu",
+            ElemOp::Relu2 => "relu2",
+            ElemOp::LayerNorm1P => "layernorm_1p",
             ElemOp::DepthwiseRows(_) => "depthwise_rows",
             ElemOp::LocalAttention { rows: 0, .. } => "local_attention",
             ElemOp::LocalAttention { .. } => "local_attention_block",
@@ -424,7 +444,12 @@ pub fn loop_min_dim() -> usize {
 pub fn loop_unroll(op: ElemOp, dim: usize, arm: LoopArm) -> Option<usize> {
     if !matches!(
         op,
-        ElemOp::SwiGlu | ElemOp::GeluTanh | ElemOp::SigmoidMul | ElemOp::GeluErf
+        ElemOp::SwiGlu
+            | ElemOp::GeluTanh
+            | ElemOp::SigmoidMul
+            | ElemOp::GeluErf
+            | ElemOp::Xielu
+            | ElemOp::Relu2
     ) {
         return None;
     }

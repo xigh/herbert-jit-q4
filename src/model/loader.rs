@@ -242,6 +242,8 @@ pub fn compute_rope_sliding(
 enum Kind {
     Embedding,
     FinalNorm,
+    /// Nemotron: the bias of the final `LayerNorm1P`.
+    FinalNormBias,
     LmHead,
     /// A layer's norm or small vector, kept bf16.
     Bf16 {
@@ -311,6 +313,7 @@ fn classify(name: &str) -> Kind {
     match name.as_str() {
         "model.embed_tokens.weight" => return Kind::Embedding,
         "model.norm.weight" => return Kind::FinalNorm,
+        "model.norm.bias" => return Kind::FinalNormBias,
         // LFM2: the final norm is named after the embedding.
         "model.embedding_norm.weight" => return Kind::FinalNorm,
         "lm_head.weight" => return Kind::LmHead,
@@ -333,6 +336,40 @@ fn classify(name: &str) -> Kind {
         "post_attention_layernorm.weight" => Kind::Bf16 {
             layer,
             field: "post_attention_layernorm",
+        },
+        // Apertus: the same two norms under their own names, and the four scalars of its xIELU.
+        "attention_layernorm.weight" => Kind::Bf16 {
+            layer,
+            field: "input_layernorm",
+        },
+        "feedforward_layernorm.weight" => Kind::Bf16 {
+            layer,
+            field: "post_attention_layernorm",
+        },
+        "mlp.act_fn.alpha_p" => Kind::F32 {
+            layer,
+            field: "xielu_alpha_p",
+        },
+        "mlp.act_fn.alpha_n" => Kind::F32 {
+            layer,
+            field: "xielu_alpha_n",
+        },
+        "mlp.act_fn.beta" => Kind::F32 {
+            layer,
+            field: "xielu_beta",
+        },
+        "mlp.act_fn.eps" => Kind::F32 {
+            layer,
+            field: "xielu_eps",
+        },
+        // Nemotron: the biases of its `LayerNorm1P`, put after the weights at assembly.
+        "input_layernorm.bias" => Kind::Bf16 {
+            layer,
+            field: "input_layernorm_bias",
+        },
+        "post_attention_layernorm.bias" => Kind::Bf16 {
+            layer,
+            field: "post_attention_layernorm_bias",
         },
         "self_attn.q_proj.weight" => Kind::Matrix {
             layer,
@@ -629,6 +666,7 @@ fn mamba_channel(c: usize, key: usize, value: usize) -> usize {
 enum Loaded {
     Embedding(Vec<BF16>),
     FinalNorm(Vec<BF16>),
+    FinalNormBias(Vec<BF16>),
     LmHead(Vec<BF16>),
     Bf16 {
         layer: usize,
@@ -966,6 +1004,13 @@ impl PartialLayer {
                 PackedBf16R16Weight::empty(config.hidden_size, 0),
             );
         }
+        // Apertus and Nemotron: no `gate_proj`, an empty matrix the scheduler never reads.
+        if config.mlp_ungated() {
+            self.matrices.insert(
+                "gate_proj",
+                PackedBf16R16Weight::empty(intermediate_size, 0),
+            );
+        }
         let gate_proj = self.take_matrix(layer, "gate_proj")?;
         if gate_proj.n != intermediate_size {
             return Err(HerbertError::ModelLoad(format!(
@@ -1018,16 +1063,72 @@ impl PartialLayer {
             }
             None => None,
         };
+        // Apertus's xIELU: `αp = softplus(alpha_p)`, `αn = β + softplus(alpha_n)` (f32, from the
+        // stored scalars, as `XIELUActivation._xielu_python` computes them on an f32
+        // model), `β`, `ε`.
+        let act_params = if config.hidden_act == "xielu" {
+            let mut one = |f: &'static str| -> Result<f32> {
+                let v = self.take_f32(layer, f)?;
+                v.first().copied().filter(|_| v.len() == 1).ok_or_else(|| {
+                    HerbertError::ModelLoad(format!("layer {layer}: {f} is not one value"))
+                })
+            };
+            let softplus = |x: f32| {
+                if x > 20.0 {
+                    x
+                } else {
+                    (x as f64).exp().ln_1p() as f32
+                }
+            };
+            let (ap, an, beta, eps) = (
+                one("xielu_alpha_p")?,
+                one("xielu_alpha_n")?,
+                one("xielu_beta")?,
+                one("xielu_eps")?,
+            );
+            AVec::from_vec(vec![
+                softplus(ap),
+                beta + softplus(an),
+                beta,
+                eps,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ])
+        } else {
+            AVec::from_vec(Vec::new())
+        };
+        // Nemotron's `LayerNorm1P`: each norm is its weight then its bias.
+        let mut layer_norm = |name: &'static str, bias: &'static str| -> Result<AVec<BF16>> {
+            let w = self.take_bf16(layer, name)?;
+            if config.norm_type != crate::core::config::NormType::LayerNorm1P {
+                return Ok(w);
+            }
+            let b = self.take_bf16(layer, bias)?;
+            if b.len() != w.len() {
+                return Err(HerbertError::ModelLoad(format!(
+                    "layer {layer}: {bias} and {name} differ in length"
+                )));
+            }
+            let mut v = w.to_vec();
+            v.extend_from_slice(&b);
+            Ok(AVec::from_vec(v))
+        };
+        let input_layernorm = layer_norm("input_layernorm", "input_layernorm_bias")?;
+        let post_attention_layernorm =
+            layer_norm("post_attention_layernorm", "post_attention_layernorm_bias")?;
         Ok(DecoderLayer {
             lfm3,
-            input_layernorm: self.take_bf16(layer, "input_layernorm")?,
+            input_layernorm,
             block,
-            post_attention_layernorm: self.take_bf16(layer, "post_attention_layernorm")?,
+            post_attention_layernorm,
             mlp: Mlp {
                 gate_proj,
                 up_proj: self.take_matrix(layer, "up_proj")?,
                 down_proj: self.take_matrix(layer, "down_proj")?,
                 intermediate_size,
+                act_params,
             },
             gemma: None,
             qwen_moe,
@@ -1077,6 +1178,7 @@ pub fn load_model(
 
     let mut embed_tokens: Option<Vec<BF16>> = None;
     let mut final_norm: Option<Vec<BF16>> = None;
+    let mut final_norm_bias: Option<Vec<BF16>> = None;
     let mut lm_head_raw: Option<Vec<BF16>> = None;
     let mut layers: Vec<PartialLayer> = (0..config.num_layers)
         .map(|_| PartialLayer::default())
@@ -1115,6 +1217,7 @@ pub fn load_model(
             Ok(match classify(name) {
                 Kind::Embedding => Loaded::Embedding(load_bf16_from_view(&view, name)?),
                 Kind::FinalNorm => Loaded::FinalNorm(load_bf16_from_view(&view, name)?),
+                Kind::FinalNormBias => Loaded::FinalNormBias(load_bf16_from_view(&view, name)?),
                 Kind::LmHead => Loaded::LmHead(load_bf16_from_view(&view, name)?),
                 Kind::Bf16 { layer, field } => Loaded::Bf16 {
                     layer,
@@ -1370,6 +1473,7 @@ pub fn load_model(
             match item {
                 Loaded::Embedding(v) => embed_tokens = Some(v),
                 Loaded::FinalNorm(v) => final_norm = Some(v),
+                Loaded::FinalNormBias(v) => final_norm_bias = Some(v),
                 Loaded::LmHead(v) => lm_head_raw = Some(v),
                 Loaded::Bf16 { layer, field, data } => {
                     layers
@@ -1472,8 +1576,19 @@ pub fn load_model(
 
     let mut embed_tokens = embed_tokens
         .ok_or_else(|| HerbertError::ModelLoad("missing model.embed_tokens.weight".into()))?;
-    let norm =
+    let mut norm =
         final_norm.ok_or_else(|| HerbertError::ModelLoad("missing model.norm.weight".into()))?;
+    // Nemotron's `LayerNorm1P`: the weight then the bias, as the kernel reads them.
+    if config.norm_type == crate::core::config::NormType::LayerNorm1P {
+        let bias = final_norm_bias
+            .ok_or_else(|| HerbertError::ModelLoad("missing model.norm.bias".into()))?;
+        if bias.len() != norm.len() {
+            return Err(HerbertError::ModelLoad(
+                "model.norm.bias and model.norm.weight differ in length".into(),
+            ));
+        }
+        norm.extend_from_slice(&bias);
+    }
     // The language head: its own matrix, or the embedding table when tied. Granite 3 divides the
     // logits by `logits_scaling` (folded into the head) and multiplies the embeddings by
     // `embedding_multiplier` (folded into the table, after the tied head took its copy).

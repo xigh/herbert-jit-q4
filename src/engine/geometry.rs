@@ -121,6 +121,7 @@ pub fn geometry(config: &Config, model: &Model) -> Result<Geometry> {
             .or(config.granite.map(|g| g.attention_multiplier)),
         // Qwen3.5 norms are zero-centred: `(1 + w) · rms(x)` for every norm of the model.
         norm_plus_one: config.norm_type == crate::core::config::NormType::GemmaRMSNorm,
+        layer_norm_1p: config.norm_type == crate::core::config::NormType::LayerNorm1P,
         output_gate: config.attn_output_gate,
         qkv_bias: config.qkv_bias,
         gemma: gemma.map(|g| crate::jit::GemmaShape {
@@ -158,7 +159,7 @@ pub fn geometry(config: &Config, model: &Model) -> Result<Geometry> {
             ),
         );
     }
-    if config.gemma.is_none() && config.hidden_act != "silu" {
+    if config.gemma.is_none() && !matches!(config.hidden_act.as_str(), "silu" | "xielu" | "relu2") {
         deviations.note(
             None,
             &format!(
@@ -310,16 +311,23 @@ fn cumulate_delta(delta: &mut Option<DeltaBudget>, dn: &GatedDeltaNet) {
     }
 }
 
+/// The activation of the dense MLP: Gemma's GeLU, Apertus's xIELU, Nemotron's squared ReLU, SwiGLU
+/// elsewhere.
+pub fn activation_of(config: &Config) -> Activation {
+    match config.hidden_act.as_str() {
+        _ if config.gemma.is_some() => Activation::GeluTanh,
+        "xielu" => Activation::Xielu,
+        "relu2" => Activation::Relu2,
+        _ => Activation::SwiGlu,
+    }
+}
+
 /// The model's distinct MLP widths with their activation, in order of
 /// appearance: the scheduler compiles one activation kernel per width.
 pub fn mlp_widths(model: &Model) -> Vec<(Activation, usize)> {
     let mut v: Vec<(Activation, usize)> = Vec::new();
     for layer in &model.decoder_layers {
-        let activation = if model.config.gemma.is_some() {
-            Activation::GeluTanh
-        } else {
-            Activation::SwiGlu
-        };
+        let activation = activation_of(&model.config);
         let key = (activation, layer.mlp.intermediate_size);
         // No dense MLP (Granite 3): no activation to compile for it.
         if key.1 != 0 && !v.contains(&key) {

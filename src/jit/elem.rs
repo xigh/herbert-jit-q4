@@ -354,6 +354,120 @@ mod tests {
         }
     }
 
+    /// `Xielu` (Apertus) against `XIELUActivation._xielu_python` in f64, and `Relu2` (Nemotron)
+    /// against `max(x, 0)²`: within one bf16 step, unrolled and looped widths, both x86 arms.
+    #[test]
+    fn xielu_and_relu2_are_the_reference() {
+        if select_isa().is_none() || !cfg!(target_arch = "x86_64") {
+            return;
+        }
+        // The parameters of a checkpoint (`αp = softplus(alpha_p)`, `αn = β + softplus(alpha_n)`),
+        // β = ½, ε = −1e-6.
+        let (ap, an, beta, eps) = (0.75f32, 0.92f32, 0.5f32, -1e-6f32);
+        let params = [ap, an, beta, eps, 0.0, 0.0, 0.0, 0.0];
+        for dim in [96usize, 4096, 12288] {
+            // Values from −8 to 8, small ones near zero included.
+            let x: Vec<u16> = values(dim, 31)
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| bf16(f32_of(v) * if i % 7 == 0 { 1e-3 } else { 4.0 }))
+                .collect();
+            let xielu: Vec<u16> = x
+                .iter()
+                .map(|&v| {
+                    let x = f32_of(v) as f64;
+                    let y = if x > 0.0 {
+                        ap as f64 * x * x + beta as f64 * x
+                    } else {
+                        ((x.min(eps as f64)).exp_m1() - x) * an as f64 + beta as f64 * x
+                    };
+                    bf16(y as f32)
+                })
+                .collect();
+            let relu2: Vec<u16> = x
+                .iter()
+                .map(|&v| bf16((f32_of(v).max(0.0) as f64).powi(2) as f32))
+                .collect();
+            for (op, want) in [(ElemOp::Xielu, &xielu), (ElemOp::Relu2, &relu2)] {
+                for (arm, code) in arms(ElemSpec { op, dim }) {
+                    let f: SwiGluFn = unsafe { std::mem::transmute(code.as_ptr()) };
+                    let mut y = vec![0u16; dim];
+                    unsafe { f(x.as_ptr(), params.as_ptr().cast(), y.as_mut_ptr()) };
+                    // Within one bf16 step, or, where `(expm1(x) − x)·αn` and `β·x` cancel (x
+                    // around −1 to −3, the result a thousandth of its terms),
+                    // within 2e-7·(1 + |x|) absolutely: the f32 rounding of terms of
+                    // order one, which torch's f32 has as well.
+                    let bad = |i: usize| {
+                        ulps(y[i], want[i]) > 1
+                            && (f32_of(y[i]) - f32_of(want[i])).abs()
+                                > 2e-7 * (1.0 + f32_of(x[i]).abs())
+                    };
+                    let worst_abs = (0..dim)
+                        .map(|i| (f32_of(y[i]) - f32_of(want[i])).abs())
+                        .fold(0f32, f32::max);
+                    if let Some(at) = (0..dim).find(|&i| bad(i)) {
+                        panic!(
+                            "{} {arm} dim {dim}: {} bf16 steps at {at}: f({}) gives {}, not {}",
+                            op.name(),
+                            ulps(y[at], want[at]),
+                            f32_of(x[at]),
+                            f32_of(y[at]),
+                            f32_of(want[at])
+                        );
+                    }
+                    eprintln!("{} {arm} dim {dim}: |Δ| max {worst_abs:e}", op.name());
+                }
+            }
+        }
+    }
+
+    /// `LayerNorm1P` (Nemotron) against the reference in f64 with `(1 + g)`: within one bf16 step.
+    #[test]
+    fn layer_norm_1p_adds_one_to_the_weight() {
+        if select_isa().is_none() || !cfg!(target_arch = "x86_64") {
+            return;
+        }
+        for dim in [64usize, 2048] {
+            let x: Vec<u16> = values(dim, 5)
+                .iter()
+                .map(|&v| bf16(f32_of(v) + 3.0))
+                .collect();
+            let mut w: Vec<u16> = values(dim, 9)
+                .iter()
+                .map(|&v| bf16(f32_of(v) * 0.05))
+                .collect();
+            w.extend(values(dim, 13));
+            let eps = 1e-5f32;
+            let xf: Vec<f64> = x.iter().map(|&v| f32_of(v) as f64).collect();
+            let mu = xf.iter().sum::<f64>() / dim as f64;
+            let var = xf.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / dim as f64;
+            let inv = 1.0 / (var + eps as f64).sqrt();
+            let want: Vec<u16> = (0..dim)
+                .map(|i| {
+                    bf16(
+                        ((xf[i] - mu) * inv * (1.0 + f32_of(w[i]) as f64)
+                            + f32_of(w[dim + i]) as f64) as f32,
+                    )
+                })
+                .collect();
+            for (arm, code) in arms(ElemSpec {
+                op: ElemOp::LayerNorm1P,
+                dim,
+            }) {
+                let f: RmsNormFn = unsafe { std::mem::transmute(code.as_ptr()) };
+                let mut y = vec![0u16; dim];
+                unsafe { f(x.as_ptr(), w.as_ptr(), y.as_mut_ptr(), eps) };
+                let worst = y
+                    .iter()
+                    .zip(&want)
+                    .map(|(&a, &b)| ulps(a, b))
+                    .max()
+                    .unwrap();
+                assert!(worst <= 1, "{arm} dim {dim}: {worst} bf16 steps");
+            }
+        }
+    }
+
     /// `DepthwiseRows` gives `bf16(Σᵣ x[r]·w[r])`, the products fused in row order from zero, bit
     /// for bit.
     #[test]

@@ -22,7 +22,13 @@ pub struct Template {
     env: Environment<'static>,
     family: Family,
     pub source: String,
+    /// `bos_token` of the tokenizer's configuration (the ChatML family: MiniCPM5 writes it), empty
+    /// when none.
+    bos: String,
 }
+
+/// Apertus v1.1's template, adapted for OpenAI-format messages and tools (`Family::Apertus`).
+pub const APERTUS_TEMPLATE: &str = include_str!("../templates/apertus.jinja");
 
 /// `json.dumps(v, ensure_ascii=False)`: Python's default separators.
 pub fn py_json(v: &Value) -> String {
@@ -269,6 +275,20 @@ fn strip_generation_tags(source: &str) -> String {
 
 impl Template {
     pub fn load(model_dir: &Path, family: Family) -> Result<Template> {
+        let bos = std::fs::read(model_dir.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|c| match &c["bos_token"] {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => o.get("content").and_then(Value::as_str).map(str::to_string),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if family == Family::Apertus {
+            let mut t = Self::from_source(APERTUS_TEMPLATE.to_string(), family)?;
+            t.bos = bos;
+            return Ok(t);
+        }
         let source = match std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
             Ok(s) => s,
             Err(_) => {
@@ -283,7 +303,9 @@ impl Template {
                     .to_string()
             }
         };
-        Self::from_source(source, family)
+        let mut t = Self::from_source(source, family)?;
+        t.bos = bos;
+        Ok(t)
     }
 
     pub fn from_source(source: String, family: Family) -> Result<Template> {
@@ -307,6 +329,8 @@ impl Template {
                 | Family::Lfm2
                 | Family::Lfm3
                 | Family::Smol
+                | Family::Apertus
+                | Family::Chatml
         ) {
             env.add_filter(
                 "tojson",
@@ -355,7 +379,10 @@ impl Template {
         // LFM's and SmolLM3's templates mark the assistant's text with `{% generation %}`
         // (transformers' extension for training masks), which writes nothing and which
         // minijinja does not know: the tags are taken out.
-        let source = if matches!(family, Family::Lfm2 | Family::Lfm3 | Family::Smol) {
+        let source = if matches!(
+            family,
+            Family::Lfm2 | Family::Lfm3 | Family::Smol | Family::Chatml
+        ) {
             strip_generation_tags(&source)
         } else {
             source
@@ -366,6 +393,7 @@ impl Template {
             env,
             family,
             source,
+            bos: String::new(),
         })
     }
 
@@ -441,6 +469,13 @@ impl Template {
                 tools => tools.map(JValue::from_serialize),
                 bos_token => "<|startoftext|>",
                 eos_token => "<|im_end|>",
+                add_generation_prompt => add_generation_prompt,
+                enable_thinking => enable_thinking,
+            },
+            Family::Apertus | Family::Chatml => minijinja::context! {
+                messages => JValue::from_serialize(&messages),
+                tools => tools.map(JValue::from_serialize),
+                bos_token => self.bos.as_str(),
                 add_generation_prompt => add_generation_prompt,
                 enable_thinking => enable_thinking,
             },

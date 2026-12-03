@@ -76,6 +76,18 @@ mod x86 {
         0.170_872_77,
     ];
 
+    /// `expm1(m) = m + m²·(1/2 + m·(1/6 + m·(1/24 + m·(1/120 + m·(1/720 + m/5040)))))` for `|m| <
+    /// ¼` (relative error below 1e-8 there): xIELU near zero, where `exp(m) − 1` would lose the
+    /// digits of `m` to cancellation.
+    const EXPM1_SERIES: [f32; 6] = [
+        0.5,
+        1.0 / 6.0,
+        1.0 / 24.0,
+        1.0 / 120.0,
+        1.0 / 720.0,
+        1.0 / 5040.0,
+    ];
+
     /// The entries of the constants table, in **slot numbers** of
     /// 32 bytes. Order does not matter; **stability** does: these
     /// numbers are the only displacements written in the emitted code.
@@ -110,8 +122,17 @@ mod x86 {
         pub const ISQ: i32 = 18;
         /// The ten coefficients of the exact GeLU's `erfc`, `P0..P9`.
         pub const P0: i32 = 19;
+        /// The four parameters of xIELU, `αp`, `αn`, `β`, `ε`, read from the second operand at
+        /// entry.
+        pub const XP: i32 = 29;
+        /// The series of `expm1` for xIELU near zero, `1/2, 1/6, …, 1/5040`, and its bound `¼`.
+        pub const SER: i32 = 33;
+        pub const QUART: i32 = 39;
+        /// `ln 2` in two parts (Cody-Waite) for xIELU's accurate `exp`.
+        pub const LN2HI: i32 = 40;
+        pub const LN2LO: i32 = 41;
         /// Number of reserved slots.
-        pub const N: i32 = 29;
+        pub const N: i32 = 42;
     }
 
     /// Table size, rounded up to 64 bytes.
@@ -336,6 +357,7 @@ mod x86 {
                 | ElemOp::Clamp
                 | ElemOp::PoolRows(_)
                 | ElemOp::LayerNorm
+                | ElemOp::LayerNorm1P
         );
         if lit_xmm0 {
             asm.vmovd(r10d, xmm0)?;
@@ -348,6 +370,19 @@ mod x86 {
         {
             let t = f.low("table:construction scratch")?;
             build_table(&mut asm, t)?;
+            // xIELU: its four f32 parameters broadcast into their slots, from `rsi`.
+            if spec.op == ElemOp::Xielu {
+                for (i, c) in EXPM1_SERIES.iter().enumerate() {
+                    store_const(&mut asm, constant::SER + i as i32, c.to_bits(), t)?;
+                }
+                store_const(&mut asm, constant::QUART, 0.25f32.to_bits(), t)?;
+                store_const(&mut asm, constant::LN2HI, 0.693_359_4f32.to_bits(), t)?;
+                store_const(&mut asm, constant::LN2LO, (-2.121_944_4e-4f32).to_bits(), t)?;
+                for i in 0..4 {
+                    asm.vbroadcastss(YMM[t.idx()], dword_ptr(rsi + 4 * i))?;
+                    asm.vmovups(c(constant::XP + i), YMM[t.idx()])?;
+                }
+            }
             f.free_low(t);
         }
 
@@ -697,7 +732,8 @@ mod x86 {
             //
             // rdi = x, rsi = w (`g` then `b`), rdx = y, xmm0 = eps (saved in r10d). The three
             // passes of the AVX-512 arm.
-            ElemOp::LayerNorm => {
+            ElemOp::LayerNorm | ElemOp::LayerNorm1P => {
+                let plus_one = spec.op == ElemOp::LayerNorm1P;
                 let n_acc = 4.min(2 * nb);
                 let acc = f.low_run(n_acc, "ln:chains of the sums")?;
                 let ld = f.low("ln:block read / temporary scalar")?;
@@ -771,6 +807,9 @@ mod x86 {
                         widen_half(&mut asm, xw, xb, half)?;
                         widen_half(&mut asm, gw, gb, half)?;
                         widen_half(&mut asm, bw, bb, half)?;
+                        if plus_one {
+                            asm.vaddps(YMM[gw.idx()], YMM[gw.idx()], c(constant::FONE))?;
+                        }
                         asm.vsubps(YMM[xw.idx()], YMM[xw.idx()], YMM[mu.idx()])?;
                         asm.vmulps(YMM[xw.idx()], YMM[xw.idx()], YMM[inv.idx()])?;
                         asm.vfmadd213ps(YMM[xw.idx()], YMM[gw.idx()], YMM[bw.idx()])?;
@@ -856,6 +895,123 @@ mod x86 {
                         let step = (unroll * 32) as i32;
                         asm.add(rcx, step)?;
                         asm.add(r8, step)?;
+                        asm.add(r9, step)?;
+                        asm.dec(r11d)?;
+                        asm.jnz(top)?;
+                    }
+                }
+            }
+
+            // ── Apertus's xIELU and Nemotron's squared ReLU, ungated ──────
+            //
+            // rdi = x, rsi = p (xIELU's `[αp, αn, β, ε]`, already in the table), rdx = y. The
+            // formulas of the AVX-512 arm; the choice of the positive branch by
+            // `vblendvps` on the mask `x > 0`.
+            ElemOp::Xielu | ElemOp::Relu2 => {
+                let xielu = spec.op == ElemOp::Xielu;
+                let xb = f.low("xielu:block of x")?;
+                let g = f.low("xielu:x widened")?;
+                let t = f.low("xielu:positive branch")?;
+                let m = f.low("xielu:negative branch, then the result")?;
+                let z = f.low("xielu:zero, then the mask")?;
+                let tmp = f.low("xielu:rounding scratch")?;
+                let te = f.low_run(3, "xielu:exp temporaries")?;
+                let out = f.low_run(2, "xielu:output halves")?;
+                let sr = f.low("xielu:expm1 by its series")?;
+                let near = f.low("xielu:|m| < ¼")?;
+                let block = |asm: &mut CodeAssembler,
+                             px: AsmRegister64,
+                             py: AsmRegister64,
+                             o: i32|
+                 -> std::result::Result<(), IcedError> {
+                    asm.vmovdqu(YMM[xb.idx()], ymmword_ptr(px + o))?;
+                    for half in 0..2 {
+                        widen_half(asm, g, xb, half)?;
+                        asm.vxorps(YMM[z.idx()], YMM[z.idx()], YMM[z.idx()])?;
+                        if xielu {
+                            // pos = (αp·x + β)·x
+                            asm.vmovaps(YMM[t.idx()], YMM[g.idx()])?;
+                            asm.vmulps(YMM[t.idx()], YMM[t.idx()], c(constant::XP))?;
+                            asm.vaddps(YMM[t.idx()], YMM[t.idx()], c(constant::XP + 2))?;
+                            asm.vmulps(YMM[t.idx()], YMM[t.idx()], YMM[g.idx()])?;
+                            // neg = (exp(min(x, ε)) − 1 − x)·αn + β·x
+                            asm.vminps(YMM[m.idx()], YMM[g.idx()], c(constant::XP + 3))?;
+                            // expm1(m): its series where |m| < ¼, exp(m) − 1 elsewhere.
+                            asm.vmovups(YMM[sr.idx()], c(constant::SER + 5))?;
+                            for i in (0..5).rev() {
+                                asm.vfmadd213ps(YMM[sr.idx()], YMM[m.idx()], c(constant::SER + i))?;
+                            }
+                            asm.vmulps(YMM[sr.idx()], YMM[sr.idx()], YMM[m.idx()])?;
+                            asm.vfmadd213ps(YMM[sr.idx()], YMM[m.idx()], YMM[m.idx()])?;
+                            asm.vandps(YMM[near.idx()], YMM[m.idx()], c(constant::ABS))?;
+                            asm.vcmpps(
+                                YMM[near.idx()],
+                                YMM[near.idx()],
+                                c(constant::QUART),
+                                0x11u32,
+                            )?;
+                            // exp(m) to an ulp or two (the cancellation of `(exp(m) − 1 − x)·αn +
+                            // β·x` near x ≈ −2 wants it): k = round(m·
+                            // log2 e), r = m − k·ln 2 in two parts, e^r by its Taylor series to r⁷.
+                            let (kf, r, ki) = (te[0].idx(), te[1].idx(), te[2].idx());
+                            asm.vmaxps(YMM[m.idx()], YMM[m.idx()], c(constant::NEG87))?;
+                            asm.vmulps(YMM[kf], YMM[m.idx()], c(constant::LOG2E))?;
+                            asm.vroundps(YMM[kf], YMM[kf], 0u32)?;
+                            asm.vmovaps(YMM[r], YMM[m.idx()])?;
+                            asm.vfnmadd231ps(YMM[r], YMM[kf], c(constant::LN2HI))?;
+                            asm.vfnmadd231ps(YMM[r], YMM[kf], c(constant::LN2LO))?;
+                            asm.vmovups(YMM[m.idx()], c(constant::SER + 5))?;
+                            for i in (0..5).rev() {
+                                asm.vfmadd213ps(YMM[m.idx()], YMM[r], c(constant::SER + i))?;
+                            }
+                            asm.vfmadd213ps(YMM[m.idx()], YMM[r], c(constant::FONE))?;
+                            asm.vfmadd213ps(YMM[m.idx()], YMM[r], c(constant::FONE))?;
+                            asm.vcvtps2dq(YMM[ki], YMM[kf])?;
+                            asm.vpslld(YMM[ki], YMM[ki], 23u32)?;
+                            asm.vpaddd(YMM[ki], YMM[ki], c(constant::ONE_BITS))?;
+                            asm.vmulps(YMM[m.idx()], YMM[m.idx()], YMM[ki])?;
+                            asm.vsubps(YMM[m.idx()], YMM[m.idx()], c(constant::FONE))?;
+                            asm.vblendvps(
+                                YMM[m.idx()],
+                                YMM[m.idx()],
+                                YMM[sr.idx()],
+                                YMM[near.idx()],
+                            )?;
+                            asm.vsubps(YMM[m.idx()], YMM[m.idx()], YMM[g.idx()])?;
+                            asm.vmulps(YMM[m.idx()], YMM[m.idx()], c(constant::XP + 1))?;
+                            asm.vmovups(YMM[tmp.idx()], c(constant::XP + 2))?;
+                            asm.vfmadd231ps(YMM[m.idx()], YMM[g.idx()], YMM[tmp.idx()])?;
+                            // mask = x > 0 (ordered, quiet), then the positive branch where it is
+                            // set.
+                            asm.vcmpps(YMM[z.idx()], YMM[g.idx()], YMM[z.idx()], 0x1Eu32)?;
+                            asm.vblendvps(YMM[m.idx()], YMM[m.idx()], YMM[t.idx()], YMM[z.idx()])?;
+                        } else {
+                            asm.vmaxps(YMM[m.idx()], YMM[g.idx()], YMM[z.idx()])?;
+                            asm.vmulps(YMM[m.idx()], YMM[m.idx()], YMM[m.idx()])?;
+                        }
+                        cvt_bf16(asm, out[half], m, tmp)?;
+                    }
+                    asm.vinserti128(YMM[out[0].idx()], YMM[out[0].idx()], XMM[out[1].x()], 1)?;
+                    asm.vmovdqu(ymmword_ptr(py + o), YMM[out[0].idx()])?;
+                    Ok(())
+                };
+                match unroll {
+                    None => {
+                        for cb in 0..nb {
+                            block(&mut asm, rdi, rdx, (cb * 32) as i32)?;
+                        }
+                    }
+                    Some(unroll) => {
+                        asm.mov(rcx, rdi)?;
+                        asm.mov(r9, rdx)?;
+                        asm.mov(r11d, (nb / unroll) as u32)?;
+                        let mut top = asm.create_label();
+                        asm.set_label(&mut top)?;
+                        for j in 0..unroll {
+                            block(&mut asm, rcx, r9, (j * 32) as i32)?;
+                        }
+                        let step = (unroll * 32) as i32;
+                        asm.add(rcx, step)?;
                         asm.add(r9, step)?;
                         asm.dec(r11d)?;
                         asm.jnz(top)?;

@@ -144,6 +144,22 @@ impl Engine {
                 adjusted.kernels.prefill_pass
             );
         }
+        // Apertus: int8 weights when 4-bit ones are asked. Its Q4 is not a port fault but the
+        // model's sensitivity: the Q4 of this engine simulated on transformers f32 (Ryzen 9
+        // 9900X, Apertus-v1.1-1.5B-Instruct, five prompts, last position) gives KL 1.29 and
+        // the top-1 wrong on 2 of 5, as the engine does; int8 activations play no part
+        // (1.31 without them), the MLP weights most (xIELU is quadratic): MLP in int8 0.12,
+        // Q4_0's grid and the head in int8 0.30, everything in int8 2.4e-3 (5/5). The MLP is 80 %
+        // of the projections, so the int8 form weighs about what a mixed one would (≈ 2.0
+        // GB against 1.9 GB). `HERBERT_APERTUS_Q4=1` keeps the 4-bit weights.
+        if config.as_ref().is_some_and(|c| c.model_type == "apertus")
+            && adjusted.kernels.neon.w_q4
+            && std::env::var("HERBERT_APERTUS_Q4").map_or(true, |v| v != "1")
+        {
+            adjusted.kernels.neon.w_q4 = false;
+            adjusted.kernels.neon.w_int8 = true;
+            eprintln!("[tuning] apertus: int8 weights instead of Q4 (its Q4 drifts: KL 1.3 against f32; HERBERT_APERTUS_Q4=1 keeps it)");
+        }
         let tuning = &adjusted;
         // The knobs of the emitters and of the pool, before either exists.
         tuning.install()?;

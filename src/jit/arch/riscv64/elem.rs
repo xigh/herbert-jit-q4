@@ -380,7 +380,10 @@ pub fn emit(spec: &ElemSpec) -> Result<Vec<u8>> {
         | ElemOp::LayerNorm
         | ElemOp::GeluErf
         | ElemOp::DepthwiseRows(_)
-        | ElemOp::LocalAttention { .. } => {
+        | ElemOp::LocalAttention { .. }
+        | ElemOp::Xielu
+        | ElemOp::Relu2
+        | ElemOp::LayerNorm1P => {
             return Err(HerbertError::Backend(format!(
                 "riscv64: elem {} is not emitted",
                 spec.op.name()

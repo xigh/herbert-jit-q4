@@ -69,6 +69,7 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
             w_up,
             w_down,
             activation,
+            act_params,
             intermediate,
             n_kv_heads,
             head_dim,
@@ -97,6 +98,7 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
             slice(v, &mut visit);
         }
         visit(*activation as usize);
+        slice(act_params, &mut visit);
         visit(*intermediate);
         visit(usize::from(n_kv_heads.is_some()));
         visit(n_kv_heads.unwrap_or(0));

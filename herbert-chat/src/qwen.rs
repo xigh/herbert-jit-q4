@@ -165,9 +165,10 @@ impl OutputParser {
                         .trim_start()
                         .starts_with('[') =>
             {
-                // LFM2: a Python list of calls, `[f(a='x'), g()]`.
+                // LFM2: a Python list of calls, `[f(a='x'), g()]`; Apertus: a JSON list, `[{"f":
+                // {"a": "x"}}]`.
                 let text = tok.decode(&self.call, false).unwrap_or_default();
-                match parse_python_calls(&text) {
+                match parse_json_calls(&text).or_else(|| parse_python_calls(&text)) {
                     Some(calls) => {
                         out.extend(calls.into_iter().map(|(name, args)| Piece::ToolCall {
                             name,
@@ -231,6 +232,15 @@ impl OutputParser {
         self.flush(tok, &mut out);
         if self.state == State::ToolCall && !self.call.is_empty() {
             let text = tok.decode(&self.call, false).unwrap_or_default();
+            // Apertus: the turn stops at the closing marker, which the parser never sees; a JSON
+            // list of calls.
+            if let Some(calls) = parse_json_calls(&text) {
+                out.extend(calls.into_iter().map(|(name, args)| Piece::ToolCall {
+                    name,
+                    arguments: args.to_string(),
+                }));
+                return out;
+            }
             // A call cut by the budget: readable as it stands, it is a call.
             match parse_call(&text, self.tools.as_ref()) {
                 Some((name, args)) => out.push(Piece::ToolCall {
@@ -313,6 +323,34 @@ pub fn parse_call(text: &str, tools: Option<&Value>) -> Option<(String, Value)> 
         };
         return args.is_object().then_some((name, args));
     }
+    // MiniCPM5: what follows its `<function` token, ` name="NAME"><param
+    // name="KEY">VALUE</param>…`, the value possibly in `<![CDATA[…]]>`.
+    if let Some(rest) = t.strip_prefix("name=\"") {
+        let (name, mut body) = rest.split_once("\">")?;
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let mut args = Map::new();
+        while let Some(at) = body.find("<param name=\"") {
+            let after = &body[at + "<param name=\"".len()..];
+            let (key, value_start) = after.split_once("\">")?;
+            let end = value_start.find("</param>").unwrap_or(value_start.len());
+            let mut raw = &value_start[..end];
+            if let Some(c) = raw
+                .trim()
+                .strip_prefix("<![CDATA[")
+                .and_then(|r| r.strip_suffix("]]>"))
+            {
+                raw = c;
+            }
+            let ty = declared_type(tools, &name, key.trim());
+            args.insert(key.trim().to_string(), value_of(raw, ty.as_deref()));
+            body = &value_start[end..];
+            body = body.strip_prefix("</param>").unwrap_or(body);
+        }
+        return Some((name, Value::Object(args)));
+    }
     let rest = t.strip_prefix("<function=")?;
     let close = rest.find('>')?;
     let name = rest[..close].trim().to_string();
@@ -342,6 +380,31 @@ pub fn parse_call(text: &str, tools: Option<&Value>) -> Option<(String, Value)> 
         body = body.strip_prefix("</parameter>").unwrap_or(body);
     }
     Some((name, Value::Object(args)))
+}
+
+/// Apertus's calls, a JSON list of one-key objects: `[{"search_documents": {"query": "…"}}, …]`.
+/// `None` unless the whole text is such a list with at least one call.
+pub fn parse_json_calls(text: &str) -> Option<Vec<(String, Value)>> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let list = v.as_array()?;
+    let mut calls = Vec::with_capacity(list.len());
+    for c in list {
+        let o = c.as_object()?;
+        if o.len() != 1 {
+            return None;
+        }
+        let (name, args) = o.iter().next()?;
+        let args = match args {
+            Value::Object(_) => args.clone(),
+            Value::Null => Value::Object(Map::new()),
+            Value::String(s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)?,
+            _ => return None,
+        };
+        calls.push((name.clone(), args));
+    }
+    (!calls.is_empty()).then_some(calls)
 }
 
 /// LFM2's calls, a Python list of calls with keyword arguments: `[get_weather(city='Paris',
