@@ -43,7 +43,7 @@
 //! of each request in files of their own.
 
 use crate::audio::{self, Recording};
-use crate::backend::{Audio, Backend};
+use crate::backend::{Audio, Backend, Vision};
 use crate::image::{self, Image};
 use crate::prefix::PrefixCache;
 use crate::repetition::{digit_mask, RepetitionGuard, RepetitionWatch};
@@ -253,6 +253,8 @@ pub struct WorkerOptions {
     pub presence_default: f32,
     /// `--repetition`: the rule that stops a generation going round in circles, or `None`.
     pub repetition: Option<RepetitionGuard>,
+    /// `--image-tokens`: the budget of an image for a request without `image_max_tokens`.
+    pub image_tokens: usize,
     /// The `system_fingerprint` of the answers: the engine's crate.
     pub fingerprint: &'static str,
 }
@@ -564,6 +566,8 @@ impl<B: Backend> Worker<B> {
     /// through its tower. The greedy token of the last token when it is text (0 after a
     /// medium), `None` when `stop` said so (the state then holds what was fed).
     #[allow(clippy::too_many_arguments)]
+    /// `budget`: the soft tokens of an image at most (the processor's `max_soft_tokens`).
+    #[allow(clippy::too_many_arguments)]
     fn feed(
         engine: &mut B,
         ids: &[u32],
@@ -571,6 +575,7 @@ impl<B: Backend> Worker<B> {
         to: usize,
         spans: &[Span],
         images: &[Image],
+        budget: usize,
         recordings: &[Recording],
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, String> {
@@ -600,7 +605,7 @@ impl<B: Backend> Worker<B> {
             match s.kind {
                 Kind::Image(i) => {
                     let im = &images[i];
-                    engine.prefill_image(&im.rgb, im.h, im.w, s.len)?;
+                    engine.prefill_image_at(&im.rgb, im.h, im.w, s.len, budget)?;
                 }
                 Kind::Audio(i) => engine.prefill_audio(&recordings[i].wave, s.len)?,
             }
@@ -1074,6 +1079,10 @@ impl<B: Backend> Worker<B> {
             .get_ids()
             .to_vec();
         let mut images = image::collect(messages).map_err(bad)?;
+        // The image budget (the processor's `max_soft_tokens`): the request's `image_max_tokens`,
+        // else `--image-tokens`.
+        let asked = body["image_max_tokens"].as_u64().map(|n| n as usize);
+        let mut budget = asked.unwrap_or(self.o.image_tokens);
         for (i, im) in images.iter_mut().enumerate() {
             im.soft = self
                 .engine
@@ -1090,6 +1099,46 @@ impl<B: Backend> Worker<B> {
             if !images.is_empty() && v.is_none() {
                 return Err(bad(format!("{}: this model reads no image", self.model)));
             }
+            // An engine that counts an image's soft tokens itself (Qwen's, LFM3-VL's
+            // `smart_resize`) reads it at its own budget only ([`Vision::max_soft`]): a
+            // request's other `image_max_tokens` is refused, `--image-tokens`
+            // (Gemma 4's budgets) does not apply to it.
+            let own = images.first().is_some_and(|im| {
+                im.soft.is_some() || self.engine.image_tokens(im.h, im.w).is_some()
+            });
+            if let Some(v) = v.filter(|_| !images.is_empty()) {
+                if own {
+                    if let Some(n) = asked.filter(|&n| n != v.max_soft) {
+                        return Err(bad(format!("{}: image_max_tokens: this model reads images at {} soft tokens only, not {n}", self.model, v.max_soft)));
+                    }
+                    budget = v.max_soft;
+                } else {
+                    if !crate::backend::IMAGE_BUDGETS.contains(&budget) {
+                        return Err(bad(format!(
+                            "image_max_tokens: one of 70, 140, 280, 560, 1120, not {budget}"
+                        )));
+                    }
+                    if budget > v.max_soft {
+                        return Err(bad(format!(
+                            "{}: images at {budget} soft tokens, this model takes {} at most",
+                            self.model, v.max_soft
+                        )));
+                    }
+                    // The same image at another budget is other soft tokens: other keys (280, the
+                    // default, keeps the keys of before the budget was chosen).
+                    if budget != 280 {
+                        for im in images.iter_mut() {
+                            im.digest ^= (budget as u64)
+                                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                .rotate_left(17);
+                        }
+                    }
+                }
+            }
+            let v = v.map(|v| Vision {
+                max_soft: budget,
+                ..v
+            });
             let engine = &self.engine;
             let image_count = |im: &Image| -> Result<(usize, usize), String> {
                 if let Some(n) = im.soft {
@@ -1256,6 +1305,7 @@ impl<B: Backend> Worker<B> {
                         p,
                         &spans,
                         &images,
+                        budget,
                         &recordings,
                         &mut || gone(),
                     )
@@ -1368,6 +1418,7 @@ impl<B: Backend> Worker<B> {
                     cut,
                     &spans,
                     &images,
+                    budget,
                     &recordings,
                     &mut || gone(),
                 )
@@ -1389,6 +1440,7 @@ impl<B: Backend> Worker<B> {
             ids.len(),
             &spans,
             &images,
+            budget,
             &recordings,
             &mut || gone(),
         )

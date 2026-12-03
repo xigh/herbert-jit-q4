@@ -20,8 +20,9 @@ pub(super) struct ModelExecution {
     decode: Option<Mounted>,
     batch: usize,
     /// Gemma 4: the regime of an image's soft tokens ([`Runner::mount_image`]), mounted at the
-    /// first image.
-    image: Option<Mounted>,
+    /// first image. The image regime, whether its rows see the whole block on the sliding
+    /// layers, the rows of its table.
+    image: Option<(Mounted, bool, usize)>,
     /// Gemma 4: the regime of a recording's soft tokens ([`Runner::mount_audio`]) and the rows of
     /// its table.
     audio: Option<(Mounted, usize)>,
@@ -322,15 +323,17 @@ impl Runner {
     /// Gemma 4: mount the regime of an image's soft tokens, one block of up to `rows` rows read
     /// from `table` (`[rows][hidden]`, the vision tower's output, which stays where it is). The
     /// prefill's lowering, but: the rows copied from `table` by index (the call's tokens are
-    /// `0..n`) and not scaled, their per-layer inputs those of the padding token, every row
-    /// seeing the whole block on the sliding layers; the trailing layers that only read an
-    /// earlier layer's cache left out (they write nothing the next rows read), and no language
-    /// head.
+    /// `0..n`) and not scaled, their per-layer inputs those of the padding token; the trailing
+    /// layers that only read an earlier layer's cache left out (they write nothing the next
+    /// rows read), and no language head. `whole` (`use_bidirectional_attention == "vision"`: 12B,
+    /// 26B A4B, 31B): every row sees the whole block on the sliding layers, the image fed as
+    /// one block; otherwise (E2B, E4B) every layer is causal, as transformers' mask, and the
+    /// image may be fed by blocks.
     ///
-    /// Qwen3-VL (the entry point of its vision, not yet served): the same block, causal, whose
-    /// program adds the deepstack vectors ([`Self::deepstack_mut`]) to every row after each of
-    /// the first layers. Its rows still turn by their sequence positions: the multimodal RoPE
-    /// of an image's `(t, h, w)` is not routed to the block yet.
+    /// Qwen3-VL (the entry point of its vision, not yet served): the same block, causal (`whole`
+    /// false), whose program adds the deepstack vectors ([`Self::deepstack_mut`]) to every row
+    /// after each of the first layers. Its rows still turn by their sequence positions: the
+    /// multimodal RoPE of an image's `(t, h, w)` is not routed to the block yet.
     ///
     /// # Safety
     ///
@@ -341,6 +344,7 @@ impl Runner {
         w: &ModelWeights<'_>,
         table: &[u16],
         rows: usize,
+        whole: bool,
     ) -> Result<()> {
         if (w.gemma.is_none() && self.shape.deepstack_layers == 0)
             || rows == 0
@@ -367,14 +371,25 @@ impl Runner {
                 "image regime: the weights differ from the mounted ones",
             ));
         }
+        // The table is read by row index, the whole of it (a causal image is fed by blocks of
+        // `rows` from any row).
+        let table = if whole {
+            &table[..rows * self.shape.hidden]
+        } else {
+            &table[..table.len() / self.shape.hidden * self.shape.hidden]
+        };
+        if table.len() < rows * self.shape.hidden {
+            return Err(error("an image table shorter than its block"));
+        }
         let mounted = self.lower_regime(
             w,
             self.executor(true),
             rows,
             (false, false, false, false),
-            Some((&table[..rows * self.shape.hidden], true)),
+            Some((table, whole)),
         )?;
-        self.execution.as_mut().expect("mounted").image = mounted;
+        self.execution.as_mut().expect("mounted").image =
+            mounted.map(|m| (m, whole, table.len() / self.shape.hidden));
         Ok(())
     }
 
@@ -538,14 +553,29 @@ impl Runner {
             .as_ref()?
             .image
             .as_ref()
-            .map(|m| m.frame_batch())
+            .map(|(m, _, _)| m.frame_batch())
     }
 
-    /// Feed the `n` soft tokens of the image regime's table at the current position, one block
-    /// (`tokens`: `0..n`).
+    /// Feed rows `tokens` of the image regime's table at the current position, one block:
+    /// consecutive rows, and the whole image (`0..n`) when its rows see the whole block.
     pub fn image_mounted(&mut self, w: &ModelWeights<'_>, tokens: &[u32]) -> Result<()> {
-        if tokens.is_empty() || tokens.iter().enumerate().any(|(i, &t)| t as usize != i) {
-            return Err(error("an image block's tokens are its rows, 0..n"));
+        let whole = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.image.as_ref())
+            .is_some_and(|(_, whole, _)| *whole);
+        let first = if whole {
+            0
+        } else {
+            tokens.first().copied().unwrap_or(0) as usize
+        };
+        if tokens.is_empty()
+            || tokens
+                .iter()
+                .enumerate()
+                .any(|(i, &t)| t as usize != first + i)
+        {
+            return Err(error("an image block's tokens are consecutive rows of its table (0..n when its rows see one another)"));
         }
         self.media_mounted(w, tokens, false)
     }
@@ -618,13 +648,16 @@ impl Runner {
             }
             ("audio", m)
         } else {
-            (
-                "image",
-                execution
-                    .image
-                    .as_mut()
-                    .ok_or_else(|| error("the image regime is not mounted"))?,
-            )
+            let (m, _, table_rows) = execution
+                .image
+                .as_mut()
+                .ok_or_else(|| error("the image regime is not mounted"))?;
+            if tokens.iter().any(|&t| t as usize >= *table_rows) {
+                return Err(error(format!(
+                    "image rows past the {table_rows} of the tower's table"
+                )));
+            }
+            ("image", m)
         };
         if n > mounted.frame_batch() {
             return Err(error(format!(

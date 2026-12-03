@@ -20,9 +20,14 @@ pub struct Vision {
     pub patch: usize,
     /// The side of the pooling window, in patches.
     pub pool: usize,
-    /// The soft tokens of one image at most (the processor's `max_soft_tokens`).
+    /// The soft tokens of one image at most: the largest of the processor's `max_soft_tokens` the
+    /// engine takes (the budget of a request is the server's `--image-tokens` or the request's
+    /// `image_max_tokens`, at most this one).
     pub max_soft: usize,
 }
+
+/// The budgets of Gemma 4's processor (`max_soft_tokens`, `_SUPPORTED_SOFT_TOKENS`).
+pub const IMAGE_BUDGETS: [usize; 5] = [70, 140, 280, 560, 1120];
 
 /// An audio tower or embedder (Gemma 4's): what the server needs to cut a recording and count its
 /// soft tokens before it feeds the prompt. The server reads the WAV, mixes it down to mono and
@@ -220,6 +225,26 @@ pub trait Backend: 'static {
     /// soft token ignores it.
     fn set_rope_shift(&mut self, _shift: usize) -> Result<()> {
         Ok(())
+    }
+    /// [`Self::prefill_image`] at a budget of `max_soft` soft tokens (the processor's
+    /// `max_soft_tokens`), the count `soft` made with it. By default, only the engine's own
+    /// ([`Vision::max_soft`]).
+    fn prefill_image_at(
+        &mut self,
+        rgb: &[u8],
+        h: usize,
+        w: usize,
+        soft: usize,
+        max_soft: usize,
+    ) -> Result<()> {
+        match self.vision() {
+            Some(v) if v.max_soft == max_soft => self.prefill_image(rgb, h, w, soft),
+            Some(v) => Err(format!(
+                "this engine reads images at {} soft tokens only, not {max_soft}",
+                v.max_soft
+            )),
+            None => Err("this engine has no image tower".into()),
+        }
     }
     /// The audio tower, `None` without one.
     fn audio(&self) -> Option<Audio> {

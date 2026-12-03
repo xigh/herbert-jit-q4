@@ -57,6 +57,10 @@ pub struct ServeOptions {
     /// `--side-slot 1`: one conversation kept aside (default 0: none). Any N above 0 is one: the
     /// engine keeps a single side state.
     pub side_slot: usize,
+    /// `--image-tokens N`: the soft tokens of an image for a request that sends no
+    /// `image_max_tokens` (the processor's `max_soft_tokens`: 70, 140, 280, 560 or 1120;
+    /// default 280).
+    pub image_tokens: usize,
     /// `--presence-penalty P`: the presence penalty of a request that sends none (default 0).
     pub presence_penalty: f32,
     /// `--api-key-file F`: the key, F's first line (F readable by its owner only). Never printed.
@@ -68,7 +72,7 @@ pub struct ServeOptions {
 }
 
 /// The usage of the options of [`ServeOptions`], for an engine's usage line.
-pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--presence-penalty P] [--api-key-file F] [--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]]";
+pub const USAGE: &str = "[--host H] [--port P] [--ctx N] [--alias NAME] [--log-dir DIR] [--prefix-cache DIR] [--prefix-cache-files N] [--keep-warm SECS] [--side-slot 0|1] [--image-tokens N] [--presence-penalty P] [--api-key-file F] [--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]]";
 
 /// A model on the device, ready to serve: its worker (run on the thread that loaded it), its
 /// template, tokenizer and `/props`.
@@ -242,6 +246,7 @@ pub fn loaded<B: Backend>(
         prefix,
         presence_default: o.presence_penalty,
         repetition: o.repetition,
+        image_tokens: o.image_tokens,
         fingerprint,
     };
     let mut worker = Worker::new(
@@ -312,6 +317,7 @@ fn start<L: Loader>(
         prefix_files: 8,
         keep_warm: None,
         side_slot: 0,
+        image_tokens: 280,
         presence_penalty: 0.0,
         api_key: None,
         repetition: Some(RepetitionGuard::default()),
@@ -334,6 +340,12 @@ fn start<L: Loader>(
             "--keep-warm" => {
                 o.keep_warm =
                     Some(std::time::Duration::from_secs(num(value()?)?)).filter(|d| !d.is_zero())
+            }
+            "--image-tokens" => {
+                o.image_tokens = num(value()?)? as usize;
+                if !crate::backend::IMAGE_BUDGETS.contains(&o.image_tokens) {
+                    return Err(format!("{flag}: one of 70, 140, 280, 560, 1120"));
+                }
             }
             "--presence-penalty" => {
                 o.presence_penalty = value()?.parse().map_err(|e| format!("{flag}: {e}"))?

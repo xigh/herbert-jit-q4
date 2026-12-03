@@ -59,7 +59,7 @@ pub struct Engine {
     dir: PathBuf,
     /// Gemma 4 E2B, E4B: the vision tower of the configuration (12B: its encoder-free embedder),
     /// mounted at the first image (`tower`), with the image regime of the runner reading its
-    /// soft tokens (`image_tokens`: `0..IMAGE_ROWS`, their rows).
+    /// soft tokens (`image_tokens`: the rows of its table, their rows).
     vision: Option<crate::engine::vision::VisionConfig>,
     tower: Option<crate::engine::vision::Encoder>,
     image_tokens: Vec<u32>,
@@ -538,36 +538,80 @@ impl Engine {
             return None;
         }
         let rows = crate::engine::vision::IMAGE_ROWS;
+        // A causal image (E2B, E4B) is fed by blocks of `rows`: every budget of the processor. One
+        // whose rows see one another (12B, 26B A4B, 31B) goes in one block, the
+        // encoder-free embedder's table is `rows` long.
+        let max = if v.bidirectional || v.unified {
+            rows
+        } else {
+            crate::engine::vision::MAX_IMAGE_TOKENS
+        };
         (self.runner.max_batch() >= rows && self.reserved >= rows).then_some((
             v.patch_size,
             v.pooling_kernel_size,
-            rows,
+            max,
         ))
+    }
+
+    /// The image budget of a request that names none: Gemma 4's default
+    /// ([`crate::engine::vision::IMAGE_ROWS`], 280), or the only one a tower that counts its
+    /// soft tokens itself takes (Qwen's: its block of `IMAGE_ROWS`; LFM3-VL's: its `max_soft`),
+    /// the third value of [`Self::vision`] for those.
+    pub fn default_image_budget(&self) -> usize {
+        match &self.lfm3_vision {
+            Some(v) => v.max_soft(),
+            None => crate::engine::vision::IMAGE_ROWS,
+        }
     }
 
     /// The image (`rgb`: `h` rows of `w` pixels) through the vision tower, its `soft` tokens fed at
     /// the current position as one block (an error if the tower makes another count). The tower
     /// and the image regime are mounted at the first image. `HERBERT_JIT_FEATS=FILE` writes the
-    /// soft tokens in f32, `HERBERT_VISION_TIMES=1` the times.
-    pub fn prefill_image(&mut self, rgb: &[u8], h: usize, w: usize, soft: usize) -> Result<()> {
-        if self.qwen_vision.is_some() {
-            return self.prefill_image_qwen(rgb, h, w, soft);
-        }
-        if self.lfm3_vision.is_some() {
+    /// soft tokens in f32, `HERBERT_VISION_TIMES=1` the times. `budget`: the processor's
+    /// `max_soft_tokens` (one of [`crate::engine::vision::IMAGE_BUDGETS`], at most what
+    /// [`Self::vision`] says); a tower too small for it is loaded again at that size, with its
+    /// image regime. A tower that counts an image's soft tokens itself (Qwen's, LFM3-VL's
+    /// `smart_resize`) takes no budget: only its own ([`Self::default_image_budget`]) is
+    /// accepted, any other refused, as the GPU engines do.
+    pub fn prefill_image(
+        &mut self,
+        rgb: &[u8],
+        h: usize,
+        w: usize,
+        soft: usize,
+        budget: usize,
+    ) -> Result<()> {
+        if self.qwen_vision.is_some() || self.lfm3_vision.is_some() {
+            let own = self.default_image_budget();
+            if budget != own {
+                return Err(HerbertError::Backend(format!(
+                    "this model reads images at {own} soft tokens only, not {budget}"
+                )));
+            }
+            if self.qwen_vision.is_some() {
+                return self.prefill_image_qwen(rgb, h, w, soft);
+            }
             return self.prefill_image_lfm3(rgb, h, w, soft);
         }
         let cfg = self.vision.clone().ok_or_else(|| {
             HerbertError::Backend("this checkpoint has no vision tower this engine serves".into())
         })?;
-        if self.vision().is_none() {
+        let Some((_, _, max)) = self.vision() else {
             return Err(HerbertError::Backend(
                 "no image block in this engine's reservation".into(),
             ));
+        };
+        if !crate::engine::vision::IMAGE_BUDGETS.contains(&budget) || budget > max {
+            return Err(HerbertError::Backend(format!("an image budget of {budget} soft tokens: this model takes one of 70, 140, 280, 560, 1120, at most {max}")));
         }
         self.room_for(soft)?;
-        if self.tower.is_none() {
+        let rows = crate::engine::vision::IMAGE_ROWS;
+        if self.tower.as_ref().is_none_or(|t| t.max_soft() < budget) {
             let t0 = Instant::now();
+            // The old tower's buffers freed before the new ones are made.
+            self.tower = None;
             let workers = crate::pool::thread_pool::global_pool().num_workers();
+            let whole = cfg.bidirectional;
             let tower = crate::engine::vision::Encoder::load(
                 &self.dir,
                 "model.",
@@ -575,21 +619,30 @@ impl Engine {
                 self.config.hidden_size,
                 &self.runner,
                 workers,
+                budget.max(rows),
             )?;
-            let rows = crate::engine::vision::IMAGE_ROWS;
             let weights = Self::borrow_weights(&self.model, &self.layers);
             // SAFETY: the table is the tower's own buffer, on the heap; the engine keeps the tower
             // (`self.tower`) for its life.
-            unsafe { self.runner.mount_image(&weights, tower.table(), rows)? };
-            self.tower = Some(tower);
-            self.image_tokens = (0..rows as u32).collect();
+            unsafe {
+                self.runner
+                    .mount_image(&weights, tower.table(), rows, whole)?
+            };
+            self.image_tokens = (0..tower.max_soft() as u32).collect();
             eprintln!(
-                "[vision] tower and image regime ready in {:.2} s",
+                "[vision] tower ({} soft tokens at most) and image regime ({}) ready in {:.2} s",
+                tower.max_soft(),
+                if whole {
+                    "the image's rows see one another on the sliding layers"
+                } else {
+                    "causal"
+                },
                 t0.elapsed().as_secs_f64()
             );
+            self.tower = Some(tower);
         }
         let tower = self.tower.as_mut().expect("the tower");
-        let (gw, gh, got, prep, tower_s) = tower.encode(&mut self.runner, rgb, h, w)?;
+        let (gw, gh, got, prep, tower_s) = tower.encode(&mut self.runner, rgb, h, w, budget)?;
         if got != soft {
             return Err(HerbertError::Backend(format!(
                 "the tower made {got} soft tokens, the server counted {soft}"
@@ -605,8 +658,15 @@ impl Engine {
         }
         let t = Instant::now();
         let weights = Self::borrow_weights(&self.model, &self.layers);
-        self.runner
-            .image_mounted(&weights, &self.image_tokens[..soft])?;
+        // Blocks of `rows` (one block when the image's rows see one another: `got ≤ rows`, the
+        // embedder's limit).
+        let mut at = 0;
+        while at < got {
+            let n = (got - at).min(rows);
+            self.runner
+                .image_mounted(&weights, &self.image_tokens[at..at + n])?;
+            at += n;
+        }
         if std::env::var_os("HERBERT_VISION_TIMES").is_some() {
             eprintln!(
                 "[vision] {w}×{h} → {gw}×{gh} patches → {soft} soft tokens: preparation {:.1} ms, tower {:.1} ms, fed {:.1} ms ({} threads)",

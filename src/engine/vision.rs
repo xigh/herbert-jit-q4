@@ -24,8 +24,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// Soft tokens of one image at most (the processor's `default_output_length`).
+/// Soft tokens of one image by default (the processor's `max_soft_tokens`, 280), and the rows of
+/// one block of the image and audio regimes.
 pub const IMAGE_ROWS: usize = 280;
+
+/// The budgets the processor takes (`_SUPPORTED_SOFT_TOKENS` of `image_processing_gemma4.py`).
+pub const IMAGE_BUDGETS: [usize; 5] = [70, 140, 280, 560, 1120];
+
+/// The largest of [`IMAGE_BUDGETS`]: the soft tokens of one image at most.
+pub const MAX_IMAGE_TOKENS: usize = 1120;
 
 /// The tower of `config.json` (`vision_config`).
 #[derive(Clone, Debug)]
@@ -49,6 +56,31 @@ pub struct VisionConfig {
     /// tower's geometry (layers, heads, MLP) 0.
     pub unified: bool,
     pub mm_posemb_size: usize,
+    /// The text model's `use_bidirectional_attention == "vision"` (12B, 26B A4B, 31B): the soft
+    /// tokens of an image see one another whole on the sliding layers. Absent or `null` (E2B,
+    /// E4B): they are causal on every layer, as transformers' `create_masks_for_generate`
+    /// (llama.cpp's fix of the same mistake: #28318, #28335).
+    pub bidirectional: bool,
+}
+
+/// Whether the soft tokens of an image see one another whole on the sliding layers: the
+/// configuration's `use_bidirectional_attention` (`text_config`, or the root of a text-only
+/// configuration) equal to `"vision"`. `HERBERT_IMAGE_MASK=whole` or `causal` overrides it (a
+/// diagnostic).
+pub fn bidirectional_images(root: &serde_json::Value) -> bool {
+    match std::env::var("HERBERT_IMAGE_MASK").as_deref() {
+        Ok("whole") => return true,
+        Ok("causal") => return false,
+        _ => {}
+    }
+    let key = |v: &serde_json::Value| {
+        v.get("use_bidirectional_attention")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    // The text model's own configuration when there is one (its `null` stays `null`), else the
+    // root.
+    key(root.get("text_config").unwrap_or(root)).as_deref() == Some("vision")
 }
 
 impl VisionConfig {
@@ -89,6 +121,7 @@ impl VisionConfig {
                 standardize: false,
                 unified: true,
                 mm_posemb_size: u("mm_posemb_size")?,
+                bidirectional: bidirectional_images(&root),
             };
             let side = c.patch_size * c.pooling_kernel_size;
             let served = u("output_proj_dims") == Some(dim)
@@ -126,6 +159,7 @@ impl VisionConfig {
                 .unwrap_or(false),
             unified: false,
             mm_posemb_size: 0,
+            bidirectional: bidirectional_images(&root),
         };
         // Heads of any multiple of 8 (the attention's and the per-head norms' last partial block;
         // 72 in 26B-A4B), the RoPE's quarter whole; an MLP of any multiple of 16 (the
@@ -245,7 +279,7 @@ fn bf16_to_f32(b: u16) -> f32 {
 impl Tower {
     /// Read, pack and mount the tower of `dir` for soft tokens of `out_hidden` values, `workers`
     /// participants; the tensors' names start with `prefix` (`model.` in Gemma 4, nothing in
-    /// EmbeddingGemma 2).
+    /// EmbeddingGemma 2). `max_soft`: the largest budget it serves (its buffers' rows).
     pub(crate) fn load(
         dir: &Path,
         prefix: &str,
@@ -253,6 +287,7 @@ impl Tower {
         out_hidden: usize,
         runner: &dyn Apart,
         workers: usize,
+        max_soft: usize,
     ) -> Result<Tower> {
         if cfg.unified {
             return Err(HerbertError::Backend(
@@ -352,7 +387,7 @@ impl Tower {
             positions: cfg.position_embedding_size,
             eps: cfg.rms_norm_eps,
             pool: cfg.pooling_kernel_size,
-            max_soft: IMAGE_ROWS,
+            max_soft,
             out_hidden,
             standardize: cfg.standardize,
         };
@@ -435,16 +470,24 @@ impl Tower {
 
     /// The image (`rgb`: `h` rows of `w` pixels) prepared and through the tower: its soft tokens in
     /// [`Self::table`]. `(grid_w, grid_h, soft tokens, seconds of the preparation, seconds of
-    /// the tower)`.
+    /// the tower)`. `budget`: the processor's `max_soft_tokens`, at most the tower's
+    /// `max_soft`.
     pub(crate) fn encode(
         &mut self,
         runner: &mut dyn Apart,
         rgb: &[u8],
         h: usize,
         w: usize,
+        budget: usize,
     ) -> Result<(usize, usize, usize, f64, f64)> {
         let t0 = Instant::now();
-        let (gw, gh) = self.prepare(rgb, h, w)?;
+        if budget == 0 || budget > self.shape.max_soft {
+            return Err(HerbertError::Backend(format!(
+                "an image budget of {budget} soft tokens: this tower takes {} at most",
+                self.shape.max_soft
+            )));
+        }
+        let (gw, gh) = self.prepare(rgb, h, w, budget)?;
         let t1 = Instant::now();
         let k = self.shape.pool;
         let (rows, soft) = (gw * gh, gw * gh / (k * k));
@@ -479,7 +522,7 @@ impl Tower {
 
     /// The patches, their positions and their RoPE tables into the buffers; the grid's `(width,
     /// height)` in patches.
-    fn prepare(&mut self, rgb: &[u8], h: usize, w: usize) -> Result<(usize, usize)> {
+    fn prepare(&mut self, rgb: &[u8], h: usize, w: usize, budget: usize) -> Result<(usize, usize)> {
         let (patch, k) = (self.cfg.patch_size, self.cfg.pooling_kernel_size);
         if rgb.len() != h * w * 3 {
             return Err(HerbertError::Backend(format!(
@@ -487,7 +530,7 @@ impl Tower {
                 rgb.len()
             )));
         }
-        let (th, tw) = target_size(h, w, patch, IMAGE_ROWS * k * k, k)?;
+        let (th, tw) = target_size(h, w, patch, budget * k * k, k)?;
         let resized = if th == h && tw == w {
             rgb.to_vec()
         } else {
@@ -688,8 +731,14 @@ impl Unified {
         rgb: &[u8],
         h: usize,
         w: usize,
+        budget: usize,
     ) -> Result<(usize, usize, usize, f64, f64)> {
         let t0 = Instant::now();
+        if budget == 0 || budget > IMAGE_ROWS {
+            return Err(HerbertError::Backend(format!(
+                "an image budget of {budget} soft tokens: this embedder takes {IMAGE_ROWS} at most"
+            )));
+        }
         let (patch, k) = (self.cfg.patch_size, self.cfg.pooling_kernel_size);
         if rgb.len() != h * w * 3 {
             return Err(HerbertError::Backend(format!(
@@ -697,7 +746,7 @@ impl Unified {
                 rgb.len()
             )));
         }
-        let (th, tw) = target_size(h, w, patch, IMAGE_ROWS * k * k, k)?;
+        let (th, tw) = target_size(h, w, patch, budget * k * k, k)?;
         let resized = if th == h && tw == w {
             rgb.to_vec()
         } else {
@@ -754,6 +803,7 @@ pub enum Encoder {
 
 impl Encoder {
     /// Read, pack and mount what `cfg` describes.
+    /// `max_soft`: the largest budget the tower serves (the encoder-free embedder: [`IMAGE_ROWS`]).
     pub(crate) fn load(
         dir: &Path,
         prefix: &str,
@@ -761,6 +811,7 @@ impl Encoder {
         out_hidden: usize,
         runner: &dyn Apart,
         workers: usize,
+        max_soft: usize,
     ) -> Result<Encoder> {
         Ok(if cfg.unified {
             Encoder::Unified(Box::new(Unified::load(
@@ -768,9 +819,17 @@ impl Encoder {
             )?))
         } else {
             Encoder::Tower(Box::new(Tower::load(
-                dir, prefix, cfg, out_hidden, runner, workers,
+                dir, prefix, cfg, out_hidden, runner, workers, max_soft,
             )?))
         })
+    }
+
+    /// The largest budget it serves.
+    pub fn max_soft(&self) -> usize {
+        match self {
+            Encoder::Tower(t) => t.shape.max_soft,
+            Encoder::Unified(_) => IMAGE_ROWS,
+        }
     }
 
     /// The soft tokens' table.
@@ -789,10 +848,11 @@ impl Encoder {
         rgb: &[u8],
         h: usize,
         w: usize,
+        budget: usize,
     ) -> Result<(usize, usize, usize, f64, f64)> {
         match self {
-            Encoder::Tower(t) => t.encode(runner, rgb, h, w),
-            Encoder::Unified(u) => u.encode(runner, rgb, h, w),
+            Encoder::Tower(t) => t.encode(runner, rgb, h, w, budget),
+            Encoder::Unified(u) => u.encode(runner, rgb, h, w, budget),
         }
     }
 }
@@ -956,6 +1016,57 @@ pub(crate) fn resize(src: &[u8], h: usize, w: usize, th: usize, tw: usize) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mask of an image's soft tokens follows `use_bidirectional_attention` as transformers
+    /// does: only `"vision"` lets them see one another (12B, 26B A4B, 31B); `null` or absent
+    /// (E2B, E4B) keeps them causal on every layer. The engine read them whole on E2B before:
+    /// CER 0.71 against 0.048 for transformers on scanned pages.
+    #[test]
+    fn image_rows_are_causal_unless_the_configuration_says_vision() {
+        if std::env::var_os("HERBERT_IMAGE_MASK").is_some() {
+            return;
+        }
+        let of = |s: &str| bidirectional_images(&serde_json::from_str(s).unwrap());
+        assert!(!of(
+            r#"{"text_config": {"use_bidirectional_attention": null}}"#
+        ));
+        assert!(!of(r#"{"text_config": {}}"#));
+        assert!(!of(
+            r#"{"text_config": {"use_bidirectional_attention": "all"}}"#
+        ));
+        assert!(of(
+            r#"{"text_config": {"use_bidirectional_attention": "vision"}}"#
+        ));
+        assert!(of(r#"{"use_bidirectional_attention": "vision"}"#));
+        assert!(!of(
+            r#"{"use_bidirectional_attention": "vision", "text_config": {"use_bidirectional_attention": null}}"#
+        ));
+    }
+
+    /// Every budget of the processor gives a grid of whole cells within it, as transformers'
+    /// `get_aspect_ratio_preserving_size`.
+    #[test]
+    fn every_budget_gives_whole_cells_within_it() {
+        for budget in IMAGE_BUDGETS {
+            for (h, w) in [
+                (1754, 1240),
+                (1240, 1754),
+                (768, 768),
+                (100, 3000),
+                (3000, 100),
+                (912, 672),
+            ] {
+                let (th, tw) = target_size(h, w, 16, budget * 9, 3).unwrap();
+                assert!(
+                    th % 48 == 0 && tw % 48 == 0 && (th / 48) * (tw / 48) <= budget,
+                    "{budget}: {h}×{w} → {th}×{tw}"
+                );
+            }
+        }
+        // A4 at 150 DPI: 266 soft tokens at 280, 1092 at 1120 (transformers' counts on the corpus).
+        let (th, tw) = target_size(1754, 1240, 16, 1120 * 9, 3).unwrap();
+        assert_eq!((th / 48) * (tw / 48), 1092);
+    }
 
     /// A grid of whole cells within the budget.
     #[test]

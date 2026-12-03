@@ -214,10 +214,21 @@ impl Backend for Cpu {
         self.engine.image_soft_tokens(h, w)
     }
     // An image: resized and cut on the CPU (Pillow's bicubic), the tower in
-    // emitted kernels, its soft tokens fed as one block.
+    // emitted kernels, its soft tokens fed causally by blocks (E2B, E4B) or as one block whose
+    // rows see one another (12B).
     fn prefill_image(&mut self, rgb: &[u8], h: usize, w: usize, soft: usize) -> Result<()> {
+        self.prefill_image_at(rgb, h, w, soft, self.engine.default_image_budget())
+    }
+    fn prefill_image_at(
+        &mut self,
+        rgb: &[u8],
+        h: usize,
+        w: usize,
+        soft: usize,
+        max_soft: usize,
+    ) -> Result<()> {
         self.engine
-            .prefill_image(rgb, h, w, soft)
+            .prefill_image(rgb, h, w, soft, max_soft)
             .map_err(|e| e.to_string())
     }
     // Qwen3.5 / Qwen3.6: `smart_resize` and the multimodal RoPE (`Engine::image_tokens`,

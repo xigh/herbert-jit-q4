@@ -490,6 +490,7 @@ impl EmbedGemma {
                 self.c.hidden,
                 &self.exec,
                 self.workers,
+                crate::engine::vision::IMAGE_ROWS,
             )?);
             eprintln!(
                 "[embed] vision tower ready in {:.2} s",
@@ -497,7 +498,8 @@ impl EmbedGemma {
             );
         }
         let tower = self.tower.as_mut().expect("the tower");
-        let (gw, gh, soft, prep, tower_s) = tower.encode(&mut self.exec, rgb, h, w)?;
+        let (gw, gh, soft, prep, tower_s) =
+            tower.encode(&mut self.exec, rgb, h, w, crate::engine::vision::IMAGE_ROWS)?;
         if self.times {
             eprintln!("[embed] image {w}×{h} → {gw}×{gh} patches → {soft} soft tokens: preparation {:.1} ms, tower {:.1} ms", prep * 1e3, tower_s * 1e3);
         }

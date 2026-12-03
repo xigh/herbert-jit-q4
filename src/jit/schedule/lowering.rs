@@ -2469,8 +2469,9 @@ impl Scheduler {
     /// scales by one, the queries and keys being normed per head; the values are normed without
     /// a weight; a sliding layer sees the last `window` keys; a layer that reads another
     /// layer's cache (`mount.write == false`) computes only the queries. `image`: the rows are
-    /// the soft tokens of an image, which see one another whole on a sliding layer
-    /// (the full layers stay causal).
+    /// the soft tokens of an image that see one another whole on a sliding layer
+    /// (`use_bidirectional_attention == "vision"`; the full layers stay causal). E2B and E4B lower
+    /// their images with `false`.
     pub(crate) fn lower_gemma_layer(
         &mut self,
         builder: &mut Builder,
@@ -2706,11 +2707,13 @@ impl Scheduler {
         // The block kernel of the layer's head (`HeadKernels::sdpa_prefill`, causal), as on the
         // other models: a full layer (head 512 on Gemma 4) takes it as it is, a sliding
         // layer the one of its window, compiled here from the causal one (cached by spec;
-        // AVX-512, AVX2 and NEON all have it). The rows of an image on a sliding layer see one
-        // another whole inside a window (`whole_block` with a window): no block kernel has
-        // that mask, they stay row by row; on a full layer they are causal and take the
-        // block. A layer that reads another layer's cache reads it as its owner wrote it, the
-        // block's rows included (the owner comes first), R16 copies too on AArch64.
+        // AVX-512, AVX2 and NEON all have it). The rows of an image on a sliding layer of a model
+        // whose `use_bidirectional_attention` is `"vision"` (12B) see one another whole
+        // inside a window (`whole_block` with a window; E2B and E4B: causal, `image` false here):
+        // no block kernel has that mask, they stay row by row; on a full layer they are
+        // causal and take the block. A layer that reads another layer's cache reads it as its owner
+        // wrote it, the block's rows included (the owner comes first), R16 copies too on
+        // AArch64.
         let whole = image && g.window > 0;
         let prefill: Option<Arc<CompiledSdpaPrefill>> = match hk.sdpa_prefill.as_ref() {
             Some(_) if whole => None,
