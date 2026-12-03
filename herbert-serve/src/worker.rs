@@ -254,8 +254,9 @@ pub struct WorkerOptions {
     pub presence_default: f32,
     /// `--repetition`: the rule that stops a generation going round in circles, or `None`.
     pub repetition: Option<RepetitionGuard>,
-    /// `--image-tokens`: the budget of an image for a request without `image_max_tokens`.
-    pub image_tokens: usize,
+    /// `--image-tokens`: the budget of an image for a request without `image_max_tokens` (`None`:
+    /// 280 for Gemma 4, its own for an engine that counts its soft tokens itself).
+    pub image_tokens: Option<usize>,
     /// The `system_fingerprint` of the answers: the engine's crate.
     pub fingerprint: &'static str,
     /// Tokens never generated: `suppress_tokens` of the model's `generation_config.json` (Gemma 4
@@ -1256,8 +1257,11 @@ impl<B: Backend> Worker<B> {
         let mut images = image::collect(messages).map_err(bad)?;
         // The image budget (the processor's `max_soft_tokens`): the request's `image_max_tokens`,
         // else `--image-tokens`.
-        let asked = body["image_max_tokens"].as_u64().map(|n| n as usize);
-        let mut budget = asked.unwrap_or(self.o.image_tokens);
+        let asked = body["image_max_tokens"]
+            .as_u64()
+            .map(|n| n as usize)
+            .or(self.o.image_tokens);
+        let mut budget = asked.unwrap_or(280);
         for (i, im) in images.iter_mut().enumerate() {
             im.soft = self
                 .engine
@@ -1275,16 +1279,16 @@ impl<B: Backend> Worker<B> {
                 return Err(bad(format!("{}: this model reads no image", self.model)));
             }
             // An engine that counts an image's soft tokens itself (Qwen's, LFM3-VL's
-            // `smart_resize`) reads it at its own budget only ([`Vision::max_soft`]): a
-            // request's other `image_max_tokens` is refused, `--image-tokens`
-            // (Gemma 4's budgets) does not apply to it.
+            // `smart_resize`) reads it at its own budget only ([`Vision::max_soft`]):
+            // another one, the request's `image_max_tokens` or `--image-tokens`, is
+            // refused, as the GPU engines refuse a budget not theirs.
             let own = images.first().is_some_and(|im| {
                 im.soft.is_some() || self.engine.image_tokens(im.h, im.w).is_some()
             });
             if let Some(v) = v.filter(|_| !images.is_empty()) {
                 if own {
                     if let Some(n) = asked.filter(|&n| n != v.max_soft) {
-                        return Err(bad(format!("{}: image_max_tokens: this model reads images at {} soft tokens only, not {n}", self.model, v.max_soft)));
+                        return Err(bad(format!("{}: image budget (image_max_tokens or --image-tokens): this model reads images at {} soft tokens only, not {n}", self.model, v.max_soft)));
                     }
                     budget = v.max_soft;
                 } else {

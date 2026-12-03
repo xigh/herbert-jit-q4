@@ -59,8 +59,9 @@ pub struct ServeOptions {
     pub side_slot: usize,
     /// `--image-tokens N`: the soft tokens of an image for a request that sends no
     /// `image_max_tokens` (the processor's `max_soft_tokens`: 70, 140, 280, 560 or 1120;
-    /// default 280).
-    pub image_tokens: usize,
+    /// `None`, 280 for Gemma 4 and its own for an engine that counts its soft tokens itself,
+    /// which refuses any other).
+    pub image_tokens: Option<usize>,
     /// `--presence-penalty P`: the presence penalty of a request that sends none (default 0).
     pub presence_penalty: f32,
     /// `--api-key-file F`: the key, F's first line (F readable by its owner only). Never printed.
@@ -331,7 +332,7 @@ fn start<L: Loader>(
         prefix_files: 8,
         keep_warm: None,
         side_slot: 0,
-        image_tokens: 280,
+        image_tokens: None,
         presence_penalty: 0.0,
         api_key: None,
         repetition: Some(RepetitionGuard::default()),
@@ -356,8 +357,9 @@ fn start<L: Loader>(
                     Some(std::time::Duration::from_secs(num(value()?)?)).filter(|d| !d.is_zero())
             }
             "--image-tokens" => {
-                o.image_tokens = num(value()?)? as usize;
-                if !crate::backend::IMAGE_BUDGETS.contains(&o.image_tokens) {
+                let n = num(value()?)? as usize;
+                o.image_tokens = Some(n);
+                if !crate::backend::IMAGE_BUDGETS.contains(&n) {
                     return Err(format!("{flag}: one of 70, 140, 280, 560, 1120"));
                 }
             }
