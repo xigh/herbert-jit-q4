@@ -115,13 +115,12 @@ pub fn loaded<B: Backend>(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| family.name().into())
     });
-    let tokenizer = Arc::new(
-        Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|e| format!("tokenizer.json: {e}"))?,
-    );
+    let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        .map_err(|e| format!("tokenizer.json: {e}"))?;
     // A model without a chat template (an embedding model, a cross-encoder reranker) still loads:
     // its template refuses every chat request, and `/v1/embeddings` or `/v1/rerank` is what it
     // serves.
+    let mut chat = true;
     let template = Arc::new(match Template::load(dir, family) {
         Ok(t) => t,
         Err(e) => {
@@ -129,9 +128,35 @@ pub fn loaded<B: Backend>(
                 "[serve] {}: {e}: no chat route; /v1/embeddings and /v1/rerank only",
                 dir.display()
             );
+            chat = false;
             Template::from_source(NO_CHAT_TEMPLATE.into(), family).map_err(|e| e.to_string())?
         }
     });
+    // An encoder without a chat template: the truncation of its `tokenizer.json` is not
+    // sentence-transformers' (arctic- embed-l-v2.0 writes 512 there, its `max_seq_length` is 8
+    // 192): left out, an input past `--ctx` refused as before. When its positions hold fewer
+    // tokens than `--ctx` (an XLM-RoBERTa of 514 positions: 512 tokens, multilingual-e5,
+    // bge-reranker-base), its inputs are cut to them as sentence-transformers cuts them
+    // (`max_seq_length`, the special tokens kept; a pair cut longest first), instead of a 400
+    // for the whole request.
+    if !chat {
+        let cap = engine.capacity();
+        let t = (cap < o.ctx).then(|| tokenizers::TruncationParams {
+            max_length: cap,
+            strategy: tokenizers::TruncationStrategy::LongestFirst,
+            ..Default::default()
+        });
+        if let Some(old) = tokenizer.get_truncation().filter(|_| t.is_none()) {
+            eprintln!("[serve] tokenizer.json cuts inputs to {} tokens: not done (sentence-transformers does not)", old.max_length);
+        }
+        if t.is_some() {
+            eprintln!("[serve] the model holds {cap} tokens per input (--ctx {}): longer inputs cut to {cap}, longest first for a pair", o.ctx);
+        }
+        tokenizer
+            .with_truncation(t)
+            .map_err(|e| format!("tokenizer: {e}"))?;
+    }
+    let tokenizer = Arc::new(tokenizer);
     let dialect = Dialect::new(family, &tokenizer, &engine.eos()).map_err(|e| e.to_string())?;
     let n_ctx = engine.capacity();
     let wants = |given: bool, what: &str, can: bool| {

@@ -16,6 +16,13 @@
 //!   is the model card's probability. It is computed from the same hidden state with the head's two
 //!   rows, read in 16 bits from the checkpoint (not from the engine's head, Q4_0 on some), so it
 //!   does not depend on whether the engine keeps the logits.
+//! - Another causal reranker of the same packaging (`1_LogitScore`) on `qwen2` (mixedbread's
+//!   mxbai-rerank-base-v2): its prompt is its `chat_template.jinja` rendered with the pair as the
+//!   messages `query` and `document` (sentence- transformers' « flat » message format), its score
+//!   logit(`true_token_id`) − logit(`false_token_id`) as above.
+//!
+//! The pooling module is read in both spellings: `pooling_mode_lasttoken` (sentence-transformers up
+//! to 5.4) and `pooling_mode: "lasttoken"` (5.5 on, tencent's R3-embedding-0.6b).
 
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
@@ -32,8 +39,17 @@ pub enum Head {
     Reranker(Reranker),
 }
 
-/// Qwen3-Reranker's prompt and score.
+/// How a reranker writes its prompt.
+pub enum Form {
+    /// Qwen3-Reranker's: [`PREFIX`], the pair with the instruction, [`SUFFIX`].
+    Qwen3,
+    /// The packaging's chat template, the pair as the messages `query` and `document`.
+    Template(herbert_chat::Template),
+}
+
+/// A causal reranker's prompt and score.
 pub struct Reranker {
+    pub form: Form,
     /// The tokens `yes` and `no` (`1_LogitScore`'s `true_token_id`, `false_token_id`).
     pub yes: u32,
     pub no: u32,
@@ -61,7 +77,8 @@ fn json(path: &Path) -> Option<Value> {
 pub fn head(dir: &Path) -> Result<Head, String> {
     let config = json(&dir.join("config.json")).ok_or("config.json: unreadable")?;
     let text = config.get("text_config").unwrap_or(&config);
-    if text["model_type"].as_str() != Some("qwen3") {
+    let model_type = text["model_type"].as_str().unwrap_or_default();
+    if model_type != "qwen3" && model_type != "qwen2" {
         return Ok(Head::Lm);
     }
     let hidden = text["hidden_size"]
@@ -86,6 +103,11 @@ pub fn head(dir: &Path) -> Result<Head, String> {
     // A cross-encoder: the packaging's `yes` and `no`, else the tokenizer's.
     let logit = modules.iter().find(|(t, _)| t.ends_with("LogitScore"));
     let cross = st.as_ref().and_then(|s| s["model_type"].as_str()) == Some("CrossEncoder");
+    // qwen2: only a reranker that says so (`1_LogitScore`), with its template; a Qwen2.5 chat model
+    // stays one.
+    if model_type == "qwen2" && logit.is_none() {
+        return Ok(Head::Lm);
+    }
     if logit.is_some() || cross || (modules.is_empty() && name.contains("reranker")) {
         let ids = logit.and_then(|(_, p)| json(&dir.join(p).join("config.json")));
         let tok = Tokenizer::from_file(dir.join("tokenizer.json"))
@@ -114,7 +136,19 @@ pub fn head(dir: &Path) -> Result<Head, String> {
             head_row(dir, no as usize, hidden, tied)?,
         );
         let w = ry.iter().zip(&rn).map(|(a, b)| a - b).collect();
+        let form = if model_type == "qwen3" {
+            Form::Qwen3
+        } else {
+            let source = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| {
+                format!("chat_template.jinja: {e} (a {model_type} reranker's prompt)")
+            })?;
+            Form::Template(
+                herbert_chat::Template::from_source(source, herbert_chat::Family::Qwen2)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
         return Ok(Head::Reranker(Reranker {
+            form,
             yes,
             no,
             instruction,
@@ -123,9 +157,14 @@ pub fn head(dir: &Path) -> Result<Head, String> {
     }
     // A pooling module: the last token's, nothing after it but the normalization (no `Dense`).
     if let Some((_, p)) = modules.iter().find(|(t, _)| t.ends_with("Pooling")) {
+        if model_type != "qwen3" {
+            return Ok(Head::Lm);
+        }
         let pc =
             json(&dir.join(p).join("config.json")).ok_or(format!("{p}/config.json: unreadable"))?;
-        if pc["pooling_mode_lasttoken"].as_bool() != Some(true) {
+        if pc["pooling_mode_lasttoken"].as_bool() != Some(true)
+            && pc["pooling_mode"].as_str() != Some("lasttoken")
+        {
             return Err(format!("{p}/config.json: a Qwen3 embedding model pooled otherwise than on its last token is not served"));
         }
         if let Some((t, _)) = modules.iter().find(|(t, _)| {
@@ -133,13 +172,14 @@ pub fn head(dir: &Path) -> Result<Head, String> {
         }) {
             return Err(format!("modules.json: {t} after the pooling is not served"));
         }
+        let dim = pc["word_embedding_dimension"]
+            .as_u64()
+            .or_else(|| pc["embedding_dimension"].as_u64());
         return Ok(Head::Embedding {
-            dim: pc["word_embedding_dimension"]
-                .as_u64()
-                .map_or(hidden, |d| d as usize),
+            dim: dim.map_or(hidden, |d| d as usize),
         });
     }
-    if modules.is_empty() && name.contains("embedding") {
+    if model_type == "qwen3" && modules.is_empty() && name.contains("embedding") {
         return Ok(Head::Embedding { dim: hidden });
     }
     Ok(Head::Lm)
@@ -161,10 +201,16 @@ impl Head {
             Head::Embedding { dim } => {
                 format!("Qwen3 embedding model: the last token's hidden state, {dim} values")
             }
-            Head::Reranker(r) => format!(
-                "Qwen3 reranker: logit(yes {}) − logit(no {}) of the last token",
-                r.yes, r.no
-            ),
+            Head::Reranker(r) => match r.form {
+                Form::Qwen3 => format!(
+                    "Qwen3 reranker: logit(yes {}) − logit(no {}) of the last token",
+                    r.yes, r.no
+                ),
+                Form::Template(_) => format!(
+                    "causal reranker (its chat template): logit({}) − logit({}) of the last token",
+                    r.yes, r.no
+                ),
+            },
         }
     }
 }
@@ -173,6 +219,17 @@ impl Reranker {
     /// The tokens of (`query`, `doc`) in the model's prompt, its three parts encoded apart without
     /// special tokens, as the model card does.
     pub fn prompt(&self, tok: &Tokenizer, query: &str, doc: &str) -> Result<Vec<u32>, String> {
+        if let Form::Template(t) = &self.form {
+            let messages = serde_json::json!([{ "role": "query", "content": query }, { "role": "document", "content": doc }]);
+            let text = t
+                .render(&messages, None, false, true)
+                .map_err(|e| format!("reranker template: {e}"))?;
+            return Ok(tok
+                .encode(text.as_str(), false)
+                .map_err(|e| format!("tokenizer: {e}"))?
+                .get_ids()
+                .to_vec());
+        }
         let pair = format!(
             "<Instruct>: {}\n<Query>: {query}\n<Document>: {doc}",
             self.instruction

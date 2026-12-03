@@ -1,8 +1,11 @@
 //! XLM-RoBERTa on the CPU: BAAI/bge-m3 (`XLMRobertaModel`, its dense vector: the first token's
-//! hidden state, 1024 dimensions) on `/v1/embeddings`, BAAI/bge-reranker-v2-m3
-//! (`XLMRobertaForSequenceClassification`, one logit) on `/v1/rerank`, as transformers'
-//! `modeling_xlm_roberta.py` computes them; the encoder in one generated program (`jit/schedule/
-//! encoder.rs`), one input at a time, all its rows in one block.
+//! hidden state, 1024 dimensions) on `/v1/embeddings`, and the other `XLMRobertaModel` embedding
+//! models by the pooling of their sentence-transformers packaging (`1_Pooling/config.json`: the
+//! first token, Snowflake's arctic-embed-l-v2.0; the mean of the input's rows, intfloat's
+//! multilingual-e5-large), BAAI/bge-reranker-v2-m3 (`XLMRobertaForSequenceClassification`, one
+//! logit) on `/v1/rerank`, as transformers' `modeling_xlm_roberta.py` computes them; the encoder in
+//! one generated program (`jit/schedule/encoder.rs`), one input at a time, all its rows in one
+//! block.
 //!
 //! The host copies the input's rows of the word table (250 002 rows, left in the checkpoint's
 //! mapping) in bf16; the program adds the positions (counted from `padding_idx + 1`, as
@@ -40,10 +43,70 @@ pub enum Kind {
     Reranker,
 }
 
+/// How an embedding model's vector is read from the last layer's rows (sentence-transformers'
+/// `Pooling`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    /// The first token's row (`pooling_mode_cls_token`; bge-m3, arctic-embed-l-v2.0; no
+    /// `1_Pooling` at all).
+    Cls,
+    /// The mean of the input's rows, its special tokens included (`pooling_mode_mean_tokens`;
+    /// multilingual-e5).
+    Mean,
+}
+
+/// The pooling of `dir`'s sentence-transformers packaging (`modules.json`'s `Pooling` module):
+/// [`Pooling::Cls`] without one. A mode the encoder does not compute (max, the mean over √n,
+/// weighted, last token, several at once) is refused.
+fn pooling_of(dir: &Path) -> Result<Pooling> {
+    let read = |p: &Path| {
+        std::fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    };
+    let Some(modules) = read(&dir.join("modules.json")) else {
+        return Ok(Pooling::Cls);
+    };
+    let Some(path) = modules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["type"].as_str().is_some_and(|t| t.ends_with("Pooling")))
+        .and_then(|m| m["path"].as_str())
+    else {
+        return Ok(Pooling::Cls);
+    };
+    let c = read(&dir.join(path).join("config.json"))
+        .ok_or_else(|| HerbertError::Config(format!("{path}/config.json: unreadable")))?;
+    let on = |k: &str| c[k].as_bool() == Some(true);
+    // The two spellings: `pooling_mode_<mode>` (sentence-transformers 2–5), `pooling_mode`
+    // (sentence-transformers 5.5 on).
+    let named = c["pooling_mode"].as_str();
+    let modes: Vec<&str> = [
+        "cls_token",
+        "mean_tokens",
+        "max_tokens",
+        "mean_sqrt_len_tokens",
+        "weightedmean_tokens",
+        "lasttoken",
+    ]
+    .into_iter()
+    .filter(|m| on(&format!("pooling_mode_{m}")))
+    .collect();
+    match (named, modes.as_slice()) {
+        (Some("cls"), []) | (None, ["cls_token"]) => Ok(Pooling::Cls),
+        (Some("mean"), []) | (None, ["mean_tokens"]) => Ok(Pooling::Mean),
+        _ => Err(HerbertError::Config(format!("{path}/config.json: pooling {named:?} {modes:?}: the encoder pools on the first token or the mean"))),
+    }
+}
+
 /// The fields of `config.json` the encoder reads.
 #[derive(Clone, Debug)]
 pub struct XlmrConfig {
     pub kind: Kind,
+    /// An embedding model's pooling ([`Pooling::Cls`] for a reranker, whose head reads the first
+    /// row).
+    pub pooling: Pooling,
     pub hidden: usize,
     pub heads: usize,
     pub layers: usize,
@@ -111,8 +174,14 @@ impl XlmrConfig {
                 "position_embedding_type {p:?}: the encoder computes absolute"
             )));
         }
+        let pooling = if kind == Kind::Embedding {
+            pooling_of(dir)?
+        } else {
+            Pooling::Cls
+        };
         Ok(XlmrConfig {
             kind,
+            pooling,
             hidden: n("hidden_size")?,
             heads: n("num_attention_heads")?,
             layers: n("num_hidden_layers")?,
@@ -536,8 +605,9 @@ impl XlmrEngine {
         }
         let load_seconds = t0.elapsed().as_secs_f64();
         eprintln!(
-            "[xlmr] {:?}: {} layers, hidden {h}, {nh} heads of {}, MLP {inter}; {} projections; read and packed in {t_read:.2} s, mounted in {:.2} s; {:.0} MiB of buffers for {rows} tokens; {} bytes of code; the word table ({} rows) stays mapped",
+            "[xlmr] {:?} ({:?} pooling): {} layers, hidden {h}, {nh} heads of {}, MLP {inter}; {} projections; read and packed in {t_read:.2} s, mounted in {:.2} s; {:.0} MiB of buffers for {rows} tokens; {} bytes of code; the word table ({} rows) stays mapped",
             c.kind,
+            c.pooling,
             c.layers,
             h / nh,
             if quantized { if crate::jit::int8::q4_for(h) { "Q4" } else { "int8" } } else { "bf16" },
@@ -707,16 +777,49 @@ impl XlmrEngine {
         Ok(cls)
     }
 
-    /// The first token's hidden state (bge-m3's vector, not normalized).
+    /// The mean of the `n` rows of the input starting at row `r` (multilingual-e5's vector, not
+    /// normalized), summed in f64 from the bf16 rows.
+    fn mean_at(&self, r: usize, n: usize) -> Result<Vec<f32>> {
+        let h = self.c.hidden;
+        let mut acc = vec![0f64; h];
+        for row in self.buffers.h[r * h..(r + n) * h].chunks_exact(h) {
+            acc.iter_mut()
+                .zip(row)
+                .for_each(|(a, &b)| *a += from_bf16(b) as f64);
+        }
+        let v: Vec<f32> = acc.iter().map(|a| (a / n as f64) as f32).collect();
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(HerbertError::Backend("the mean row is not finite".into()));
+        }
+        Ok(v)
+    }
+
+    /// The vector of the input of `n` tokens starting at row `r`, by the model's pooling.
+    fn pooled_at(&self, r: usize, n: usize) -> Result<Vec<f32>> {
+        match self.c.pooling {
+            Pooling::Cls => self.cls_at(r),
+            Pooling::Mean => self.mean_at(r, n),
+        }
+    }
+
+    /// The input's vector by the model's pooling (the first token's hidden state for bge-m3), not
+    /// normalized.
     pub fn encode_cls(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.encode(&[ids])?;
-        self.cls_at(0)
+        self.pooled_at(0, ids.len())
     }
 
     /// [`XlmrEngine::encode_cls`] of several inputs, run end to end in blocks.
     pub fn encode_cls_batch(&mut self, inputs: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        let mut next = 0usize;
         self.blocks(inputs, |e, starts| {
-            starts.iter().map(|&r| e.cls_at(r)).collect()
+            let first = next;
+            next += starts.len();
+            starts
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| e.pooled_at(r, inputs[first + i].len()))
+                .collect()
         })
     }
 
