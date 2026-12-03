@@ -240,6 +240,17 @@ pub fn loaded<B: Backend>(
         // What `/v1/embeddings` takes beside text (EmbeddingGemma 2: images and recordings).
         "embedding_media": { "image": engine.embed_media_kinds().0, "audio": engine.embed_media_kinds().1 },
     });
+    let suppress = herbert_chat::sampler::suppressed_tokens(dir);
+    if !suppress.is_empty() {
+        let names: Vec<String> = suppress
+            .iter()
+            .map(|&t| format!("{t} {}", tokenizer.id_to_token(t).unwrap_or_default()))
+            .collect();
+        eprintln!(
+            "[serve] generation_config.json: never generated (suppress_tokens): {}",
+            names.join(", ")
+        );
+    }
     let wo = WorkerOptions {
         log_dir: o.log_dir.clone(),
         keep_warm: o.keep_warm,
@@ -248,6 +259,7 @@ pub fn loaded<B: Backend>(
         repetition: o.repetition,
         image_tokens: o.image_tokens,
         fingerprint,
+        suppress,
     };
     let mut worker = Worker::new(
         engine,

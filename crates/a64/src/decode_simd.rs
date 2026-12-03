@@ -106,6 +106,11 @@ pub(crate) fn decode_simd(w: u32) -> Option<String> {
         ));
     }
 
+    // ── I8MM: smmla ────────────────────────────────────────────────────
+    if w & 0xffe0_fc00 == 0x4e80_a400 {
+        return Some(format!("smmla v{d}.4s, v{n}.16b, v{m}.16b"));
+    }
+
     // ── BF16 ───────────────────────────────────────────────────────────
     if w & 0xbfe0_fc00 == 0x2e40_fc00 {
         return Some(format!(

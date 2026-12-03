@@ -59,6 +59,9 @@ impl Sampling {
 
 pub struct Sampler {
     config: Sampling,
+    /// Tokens never chosen, greedy or drawn (`suppress_tokens` of the model's
+    /// `generation_config.json`, [`suppressed_tokens`]).
+    suppressed: Vec<u32>,
     state: u64,
     /// `(logit, token)` of the whole vocabulary, reused at every draw.
     scratch: Vec<(f32, u32)>,
@@ -68,9 +71,17 @@ impl Sampler {
     pub fn new(config: Sampling) -> Self {
         Sampler {
             config,
+            suppressed: Vec::new(),
             state: config.seed | 1,
             scratch: Vec::new(),
         }
+    }
+
+    /// The same sampler, `tokens` never chosen: their logits taken as −∞ (transformers'
+    /// `SuppressTokensLogitsProcessor`).
+    pub fn suppressing(mut self, tokens: Vec<u32>) -> Self {
+        self.suppressed = tokens;
+        self
     }
 
     pub fn config(&self) -> Sampling {
@@ -80,7 +91,23 @@ impl Sampler {
     /// The next token: `argmax` as is when greedy, a draw otherwise.
     pub fn choose(&mut self, argmax: u32, logits_bf16: &[u16]) -> u32 {
         if self.config.is_greedy() {
-            return argmax;
+            if !self.suppressed.contains(&argmax) {
+                return argmax;
+            }
+            // The argmax of the others (first of equals, as the engines' argmax).
+            let best = logits_bf16
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !self.suppressed.contains(&(*i as u32)))
+                .fold((argmax as usize, f32::NEG_INFINITY), |b, (i, &v)| {
+                    let f = crate::half16::to_f32(v);
+                    if f > b.1 {
+                        (i, f)
+                    } else {
+                        b
+                    }
+                });
+            return best.0 as u32;
         }
         let inv_t = 1.0 / self.config.temperature;
         self.scratch.clear();
@@ -90,6 +117,11 @@ impl Sampler {
                 .enumerate()
                 .map(|(i, &b)| (crate::half16::to_f32(b) * inv_t, i as u32)),
         );
+        for &t in &self.suppressed {
+            if let Some(e) = self.scratch.get_mut(t as usize) {
+                e.0 = f32::NEG_INFINITY;
+            }
+        }
         let n = self.scratch.len();
         // Top-k: an O(n) selection, then only the survivors are sorted.
         let keep = if self.config.top_k > 0 {
@@ -259,5 +291,58 @@ mod tests {
             s.pick_with(0, &bf(&[2.0, 1.8]), &[], 0.0, 0.0, 1.0, &[0]),
             0
         );
+    }
+}
+
+/// The tokens a model's `generation_config.json` says never to generate (`suppress_tokens`; Gemma 4
+/// 12B: `<audio|>` and `<image|>`, which its text otherwise takes in code comments, 0.42 in bf16
+/// where transformers writes « convert »). Empty without the file or the key.
+pub fn suppressed_tokens(dir: &std::path::Path) -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    v["suppress_tokens"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_u64().map(|t| t as u32))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod suppress_tests {
+    use super::*;
+    use crate::half16::from_f32;
+
+    #[test]
+    fn suppressed_tokens_are_never_chosen() {
+        // Token 2 the best by far, then 0, then 1.
+        let logits: Vec<u16> = [3.0f32, 1.0, 9.0, -2.0]
+            .iter()
+            .map(|&v| from_f32(v))
+            .collect();
+        let mut g = Sampler::new(Sampling::greedy()).suppressing(vec![2]);
+        assert_eq!(g.choose(2, &logits), 0);
+        assert_eq!(g.choose(0, &logits), 0);
+        assert_eq!(Sampler::new(Sampling::greedy()).choose(2, &logits), 2);
+        let mut d = Sampler::new(Sampling {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 7,
+        })
+        .suppressing(vec![2]);
+        for _ in 0..2000 {
+            assert_ne!(d.choose(2, &logits), 2);
+        }
+        // With penalties: still not chosen.
+        let mut p = Sampler::new(Sampling::greedy()).suppressing(vec![2]);
+        assert_ne!(p.pick(2, &logits, &[0], 0.5, 0.0), 2);
     }
 }

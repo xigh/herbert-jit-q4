@@ -114,7 +114,15 @@ pub(crate) fn exp(fma: bool) -> Result<GeneratedKernel, ExecutionError> {
 /// errno is not part of the inference ABI; no foreign exception helper is called.
 pub(crate) fn log(fma: bool) -> Result<GeneratedKernel, ExecutionError> {
     let mut a = CodeAssembler::new(64).map_err(err)?;
-    let emit = |a: &mut CodeAssembler| -> Result<(), iced_x86::IcedError> {
+    log_body(&mut a, fma).map_err(err)?;
+    unsafe { GeneratedKernel::new(a.assemble(0).map_err(err)?) }
+}
+
+/// The instructions of [`log`], written into any assembler (as [`exp_body`]): tables in `rdi`, `x`
+/// in `xmm0`, result in `xmm0`; clobbers `rax`, `rcx`, `rdx`, `rsi`, `r11`, `xmm1`-`xmm3`, `xmm5`,
+/// `xmm6`; ends with `ret`.
+pub(crate) fn log_body(a: &mut CodeAssembler, fma: bool) -> Result<(), iced_x86::IcedError> {
+    {
         let mut core = a.create_label();
         let mut special = a.create_label();
         let mut zero = a.create_label();
@@ -206,7 +214,5 @@ pub(crate) fn log(fma: bool) -> Result<GeneratedKernel, ExecutionError> {
         a.xorps(xmm0, xmm0)?;
         a.set_label(&mut ret)?;
         a.ret()
-    };
-    emit(&mut a).map_err(err)?;
-    unsafe { GeneratedKernel::new(a.assemble(0).map_err(err)?) }
+    }
 }

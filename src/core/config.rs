@@ -426,6 +426,13 @@ impl Config {
         if model_type == "qwen3_vl_text" || model_type == "qwen3_vl" {
             return Self::from_qwen3_vl(&root, text);
         }
+        if model_type == "olala" {
+            // Olala has its own forward (`crate::olala::Olala`, OLALA.md), not the generic
+            // scheduler: the configuration is read and checked here, and the generic
+            // engine sends the caller there.
+            let olala = crate::core::olala::OlalaConfig::from_root(&root)?;
+            return Err(HerbertError::Config(format!("olala ({}): served by herbert_jit_q4::olala::Olala, not by the generic Engine (herbert-bf16-chat dispatches it)", olala.summary())));
+        }
         if model_type == "ministral3" {
             return Self::from_ministral3(&root, text, model_type);
         }

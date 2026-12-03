@@ -14,6 +14,7 @@ pub mod error;
 pub mod hugepages;
 pub mod isa;
 pub mod memory;
+pub mod olala;
 pub mod sampler;
 pub mod tensor;
 

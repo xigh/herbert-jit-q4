@@ -55,6 +55,8 @@ pub mod engine;
 pub mod hub;
 pub mod jit;
 pub mod model;
+/// Olala-v1.0-mini-7A1B (`olala`): its own forward over emitted kernels (OLALA.md).
+pub mod olala;
 pub mod pool;
 #[cfg(feature = "serve")]
 pub mod serve;

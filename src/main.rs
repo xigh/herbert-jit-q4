@@ -130,6 +130,13 @@ struct Options {
     trace_dir: PathBuf,
     dump_asm: Option<PathBuf>,
     tuning: Tuning,
+    olala_ids: Option<PathBuf>,
+    olala_chunk: usize,
+    olala_ctx: usize,
+    olala_logits: Option<PathBuf>,
+    olala_hidden: Option<PathBuf>,
+    olala_force: Option<PathBuf>,
+    olala_keep16: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -154,11 +161,36 @@ fn parse(args: &[String]) -> Result<Options, String> {
         trace_dir: PathBuf::from("traces"),
         dump_asm: None,
         tuning: Tuning::default(),
+        olala_ids: None,
+        olala_chunk: herbert_jit_q4::olala::MAX_BATCH,
+        olala_ctx: 0,
+        olala_logits: None,
+        olala_hidden: None,
+        olala_force: None,
+        // Olala --q4 keeps the four matrices that read the outliers bf16 by default (chosen
+        // 2026-11-19).
+        olala_keep16: true,
     };
     let mut trace_blocks = 64usize;
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
+            // Olala (OLALA.md): prompt ids from a JSON file, the prefill chunk (1 = token by
+            // token), dumps.
+            "--olala-ids" => o.olala_ids = Some(PathBuf::from(value()?)),
+            "--olala-chunk" => {
+                o.olala_chunk = value()?
+                    .parse()
+                    .map_err(|e| format!("--olala-chunk: {e}"))?
+            }
+            "--olala-ctx" => {
+                o.olala_ctx = value()?.parse().map_err(|e| format!("--olala-ctx: {e}"))?
+            }
+            "--olala-logits" => o.olala_logits = Some(PathBuf::from(value()?)),
+            "--olala-hidden" => o.olala_hidden = Some(PathBuf::from(value()?)),
+            "--olala-force" => o.olala_force = Some(PathBuf::from(value()?)),
+            "--olala-q4-keep16" => o.olala_keep16 = true,
+            "--olala-q4-all" => o.olala_keep16 = false,
             "--threads" => o.threads = value()?.parse().map_err(|e| format!("--threads: {e}"))?,
             "--no-think" => o.think = false,
             "--rewrite-history" => o.rewrite_history = true,
@@ -399,6 +431,27 @@ fn main() {
 
 fn run(o: Options) -> herbert_jit_q4::core::error::Result<()> {
     eprintln!("[isa] {}", herbert_jit_q4::core::isa::summary());
+    if herbert_jit_q4::olala::is_olala(&o.model_dir) {
+        let ro = herbert_jit_q4::olala::RunOptions {
+            ids_file: o.olala_ids.clone(),
+            asks: o.asks.clone(),
+            max_tokens: o.max_tokens,
+            threads: o.threads,
+            chunk: o.olala_chunk,
+            ctx: o.olala_ctx,
+            dump_logits: o.olala_logits.clone(),
+            dump_hidden: o.olala_hidden.clone(),
+            force_ids: o.olala_force.clone(),
+            q4: match (o.tuning.kernels.neon.w_q4, o.olala_keep16) {
+                (false, _) => herbert_jit_q4::olala::Q4Mode::Off,
+                (true, false) => herbert_jit_q4::olala::Q4Mode::All,
+                (true, true) => herbert_jit_q4::olala::Q4Mode::Keep16,
+            },
+        };
+        #[cfg(target_arch = "x86_64")]
+        herbert_jit_q4::olala::set_q4_sse42(o.tuning.kernels.neon.w_sse42);
+        return herbert_jit_q4::olala::run(&o.model_dir, &ro);
+    }
     let mut engine = Engine::load(&o.model_dir, o.threads, 8192, &o.tuning, &o.measure)?;
     if let Some(dir) = &o.dump_asm {
         for (prefill, name) in [(true, "prefill"), (false, "decode")] {

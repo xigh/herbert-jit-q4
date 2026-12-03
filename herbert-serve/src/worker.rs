@@ -258,6 +258,9 @@ pub struct WorkerOptions {
     pub image_tokens: usize,
     /// The `system_fingerprint` of the answers: the engine's crate.
     pub fingerprint: &'static str,
+    /// Tokens never generated: `suppress_tokens` of the model's `generation_config.json` (Gemma 4
+    /// 12B: `<audio|>`, `<image|>`).
+    pub suppress: Vec<u32>,
 }
 
 pub struct Worker<B: Backend> {
@@ -1721,7 +1724,7 @@ impl<B: Backend> Worker<B> {
             eprintln!("[req {id}] tools: the state at the start of the answer kept as a snapshot ({:.1} MiB in {:.1} ms), to take back a call written in text", self.engine.snapshot_bytes() as f64 / (1u64 << 20) as f64, t.elapsed().as_secs_f64() * 1e3);
         }
         let mut g = Gen {
-            sampler: Sampler::new(sampling),
+            sampler: Sampler::new(sampling).suppressing(self.o.suppress.clone()),
             cons,
             parser: self.dialect.parser(&self.tokenizer, tools, &ids),
             produced: Vec::new(),

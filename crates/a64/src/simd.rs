@@ -1137,6 +1137,21 @@ impl Asm {
         })();
         self.emit(w);
     }
+    /// `smmla vd.4s, vn.16b, vm.16b` (FEAT_I8MM): the 2×8 signed bytes of `vn` (row `i` = bytes
+    /// `8i..8i+7`) times the transpose of the 2×8 of `vm`, accumulated into the 2×2 int32
+    /// matrix of `vd` (lanes `[0][0], [0][1], [1][0], [1][1]`).
+    pub fn smmla(&mut self, d: Vr, n: Vr, m: Vr) {
+        let w = (|| {
+            let (dd, da) = d.vec()?;
+            let (nn, na) = n.vec()?;
+            let (mm, ma) = m.vec()?;
+            check(da == Arr::S4 && na == Arr::B16 && ma == Arr::B16, || {
+                "smmla v.4s, v.16b, v.16b".into()
+            })?;
+            Ok(0x4e80_a400 | (mm << 16) | (nn << 5) | dd)
+        })();
+        self.emit(w);
+    }
     /// `bfdot vd.4s, vn.8h, vm.2h[i]`: each f32 lane accumulates the dot
     /// product of a pair of bf16.
     pub fn bfdot(&mut self, d: Vr, n: Vr, m: Vr) {

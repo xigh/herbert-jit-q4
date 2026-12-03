@@ -74,13 +74,17 @@ pub fn summary() -> String {
     } else {
         "ymm-no-vnni"
     };
+    let hidden = masked_present();
     format!(
-        "avx2={} fma={} avxvnni={} avx512f={} avx512bf16={} → GEMM lanes {lanes}",
+        "avx2={} fma={} f16c={} avxvnni={} avx512f={} avx512vnni={} avx512bf16={} → GEMM lanes {lanes}{}",
         yes(f("avx2")),
         yes(f("fma")),
+        yes(f("f16c")),
         yes(f("avxvnni")),
         yes(f("avx512f")),
+        yes(f("avx512vnni")),
         yes(f("avx512bf16")),
+        if hidden.is_empty() { String::new() } else { format!(" (hidden: {})", hidden.join(",")) },
         lanes = lanes,
     )
 }
@@ -203,6 +207,9 @@ pub fn feature(name: &str) -> bool {
     if name.starts_with("avx512") && std::env::var_os("HERBERT_NO_AVX512").is_some() {
         return false;
     }
+    if masked(name) {
+        return false;
+    }
     match name {
         "sse4.2" => f.sse42,
         "avx" => f.avx,
@@ -220,6 +227,48 @@ pub fn feature(name: &str) -> bool {
         "rdtscp" => f.rdtscp,
         _ => false,
     }
+}
+
+/// Is this feature hidden by the environment? `HERBERT_NO_AVXVNNI=1` hides AVX-VNNI (a Zen 4/5 or
+/// Alder Lake then runs the AVX2 int8/Q4 dot product of Zen 3), and
+/// `HERBERT_NO_ISA=f16c,avx512bf16,…` hides any feature by its name in [`feature`]
+/// (`HERBERT_NO_AVX512=1` hides every `avx512*` at once). Hiding `avx2` or `fma` puts the
+/// machine below the floor: the engine then refuses to start, as on such a CPU.
+#[cfg(target_arch = "x86_64")]
+fn masked(name: &str) -> bool {
+    if name == "avxvnni" && std::env::var_os("HERBERT_NO_AVXVNNI").is_some() {
+        return true;
+    }
+    std::env::var("HERBERT_NO_ISA").is_ok_and(|v| v.split(',').any(|m| m.trim() == name))
+}
+
+/// The features hidden by `HERBERT_NO_AVX512`, `HERBERT_NO_AVXVNNI` and `HERBERT_NO_ISA` on this
+/// CPU, for the startup log.
+#[cfg(target_arch = "x86_64")]
+fn masked_present() -> Vec<&'static str> {
+    let Ok(f) = detected() else {
+        return Vec::new();
+    };
+    let all = [
+        ("sse4.2", f.sse42),
+        ("avx", f.avx),
+        ("avx2", f.avx2),
+        ("fma", f.fma),
+        ("f16c", f.f16c),
+        ("avxvnni", f.avxvnni),
+        ("avxneconvert", f.avxneconvert),
+        ("avx512f", f.avx512f),
+        ("avx512dq", f.avx512dq),
+        ("avx512bw", f.avx512bw),
+        ("avx512vl", f.avx512vl),
+        ("avx512vnni", f.avx512vnni),
+        ("avx512bf16", f.avx512bf16),
+        ("rdtscp", f.rdtscp),
+    ];
+    all.into_iter()
+        .filter(|&(n, has)| has && !feature(n))
+        .map(|(n, _)| n)
+        .collect()
 }
 
 /// **The startup check.** Call it first, before parsing anything, before
