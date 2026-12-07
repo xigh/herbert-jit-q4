@@ -78,8 +78,8 @@ impl Tuning {
         let kernels = self.kernels;
         // `--int8` / `--q4` on x86-64: `gemm_int8.rs` on AVX-512 VNNI (`zmm`), AVX-VNNI (`ymm`), or
         // AVX2 + FMA without VNNI (Zen 2, Zen 3, Intel Haswell to Comet Lake: the `ymm`
-        // kernel with `vpdpbusd` emulated, the bits of AVX-VNNI in Q4), which the engine's floor
-        // (AVX2 + FMA) guarantees; the SSE4.2 micro-kernel only when `--q4-sse42` /
+        // kernel with `vpdpbusd` emulated, the bits of AVX-VNNI in Q4 and int8), which the
+        // engine's floor (AVX2 + FMA) guarantees; the SSE4.2 micro-kernel only when `--q4-sse42` /
         // `--int8-sse42` force it.
         #[cfg(target_arch = "x86_64")]
         if kernels.neon.w_int8

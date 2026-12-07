@@ -96,11 +96,8 @@ fn quantizer_matches_reference() {
 }
 
 fn gemm_check(q4: bool) {
-    // int8 without VNNI saturates `vpmaddubsw` (module documentation of `gemm_int8.rs`): Q4 only
-    // there.
-    if !super::gemm_int8::available()
-        || !(q4 || crate::core::isa::feature("avxvnni") || super::gemm_int8::zmm())
-    {
+    // Every form this machine selects, int8 without VNNI included (`YmmDot::Avx2Sign`, exact).
+    if !super::gemm_int8::available() {
         return;
     }
     let (n, k) = (48usize, 96usize);
@@ -603,6 +600,23 @@ fn ymm_reference(
     q4: bool,
     out_bf16: bool,
 ) -> Vec<u8> {
+    ymm_reference_with(a_q, packed, n, k, mr, q4, out_bf16, false)
+}
+
+/// [`ymm_reference`], or with `saturate` (int8) the former AVX2 step in scalars: per four bytes the
+/// offset codes `u = q + 128` against the activations, each adjacent pair `u0·a0 + u1·a1`
+/// saturated to `i16` as `vpmaddubsw` does, then `− 128 · Σ a` per group.
+#[allow(clippy::too_many_arguments)]
+fn ymm_reference_with(
+    a_q: &[u8],
+    packed: &[u8],
+    n: usize,
+    k: usize,
+    mr: usize,
+    q4: bool,
+    out_bf16: bool,
+    saturate: bool,
+) -> Vec<u8> {
     let block = k / GROUP * int8::group_bytes(q4);
     let mut out = Vec::new();
     for i in 0..mr {
@@ -616,14 +630,28 @@ fn ymm_reference(
                 let sw_at = base + if q4 { 256 } else { 512 } + 4 * lane;
                 let sw = f32::from_le_bytes(packed[sw_at..sw_at + 4].try_into().unwrap());
                 let mut dot = 0i32;
-                for kk in 0..32 {
-                    let qw = if q4 {
-                        let byte = packed[base + (kk / 8) * 64 + lane * 4 + kk % 4];
-                        i32::from(if kk % 8 >= 4 { byte >> 4 } else { byte & 0xf }) - 8
-                    } else {
-                        i32::from((packed[base + (kk / 4) * 64 + lane * 4 + kk % 4] ^ 0x80) as i8)
-                    };
-                    dot += qw * i32::from(arow[g * 32 + kk] as i8);
+                if saturate {
+                    assert!(!q4);
+                    for kk in (0..32).step_by(2) {
+                        let u =
+                            |kk: usize| i32::from(packed[base + (kk / 4) * 64 + lane * 4 + kk % 4]);
+                        let a = |kk: usize| i32::from(arow[g * 32 + kk] as i8);
+                        let pair = u(kk) * a(kk) + u(kk + 1) * a(kk + 1);
+                        dot += pair.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                        dot -= 128 * (a(kk) + a(kk + 1));
+                    }
+                } else {
+                    for kk in 0..32 {
+                        let qw = if q4 {
+                            let byte = packed[base + (kk / 8) * 64 + lane * 4 + kk % 4];
+                            i32::from(if kk % 8 >= 4 { byte >> 4 } else { byte & 0xf }) - 8
+                        } else {
+                            i32::from(
+                                (packed[base + (kk / 4) * 64 + lane * 4 + kk % 4] ^ 0x80) as i8,
+                            )
+                        };
+                        dot += qw * i32::from(arow[g * 32 + kk] as i8);
+                    }
                 }
                 acc = (dot as f32).mul_add(sw * sa, acc);
             }
@@ -640,23 +668,40 @@ fn ymm_reference(
 }
 
 /// The `ymm` kernel's dot products this machine can run: `vpdpbusd` with AVX-VNNI, the AVX2 forms
-/// always (the engine's floor). int8 only `vpdpbusd`: `vpmaddubsw` saturates there.
+/// always (the engine's floor). int8: the AVX2 form this machine selects without VNNI
+/// (`ymm_dot`), `Avx2Sign` on a VNNI machine; the former saturating `Avx2` has its own test
+/// (`int8_ymm_avx2_sat_control`).
 fn ymm_dots(q4: bool) -> Vec<super::gemm_int8::YmmDot> {
     use super::gemm_int8::YmmDot;
     let mut dots = Vec::new();
     if crate::core::isa::feature("avxvnni") {
         dots.push(YmmDot::Vnni);
     }
-    if q4 && crate::core::isa::feature("avx2") {
-        dots.extend([YmmDot::Avx2Words, YmmDot::Avx2]);
+    if crate::core::isa::feature("avx2") {
+        if q4 {
+            dots.extend([YmmDot::Avx2Words, YmmDot::Avx2]);
+        } else {
+            match super::gemm_int8::ymm_dot(false) {
+                YmmDot::Vnni => dots.push(YmmDot::Avx2Sign),
+                d => dots.push(d),
+            }
+        }
     }
     dots
 }
 
+/// int8 weights at the bounds, as packed bytes `u = q + 128`: `0xff` (`q = 127`), `0x00` (`q =
+/// −128`, the padding rows of `pack_int8`), `0x01` (`q = −127`), `0x80` (`q = 0`), `0x81`, `0x85`
+/// (weights near zero: `u` near 128, already enough to saturate a pair of activations at 127),
+/// `0x7f`, `0xc0`.
+fn int8_extreme_byte(idx: usize, b: usize, g: usize) -> u8 {
+    [0xff, 0x00, 0x01, 0x85, 0x80, 0x7f, 0x81, 0xc0][(idx * 7 + b + 3 * g) % 8]
+}
+
 /// Every `ymm` form of the kernel, bit for bit against [`ymm_reference`] (so the AVX2 forms give
 /// `vpdpbusd`'s bits): `K` from one group to 4 096, one and two rows, f32 and bf16 out; then the
-/// extremes of Q4 (every code 15 or 0, activations ±127: a 16-bit lane of `Avx2Words` at
-/// `±16·15·127`).
+/// extremes (activations ±127; Q4: every code 15 or 0, a 16-bit lane of `Avx2Words` at
+/// `±16·15·127`; int8: the codes of [`int8_extreme_byte`], where the former `Avx2` step saturates).
 fn ymm_bits(q4: bool) {
     let dots = ymm_dots(q4);
     if dots.is_empty() {
@@ -676,10 +721,16 @@ fn ymm_bits(q4: bool) {
         };
         let block = k / GROUP * int8::group_bytes(q4);
         for extreme in [false, true] {
-            if extreme {
-                if !q4 {
-                    continue;
+            if extreme && !q4 {
+                for b in 0..n / 16 {
+                    for g in 0..k / GROUP {
+                        let base = b * block + g * int8::group_bytes(q4);
+                        for (idx, byte) in packed[base..base + 512].iter_mut().enumerate() {
+                            *byte = int8_extreme_byte(idx, b, g);
+                        }
+                    }
                 }
+            } else if extreme {
                 for b in 0..n / 16 {
                     for g in 0..k / GROUP {
                         let base = b * block + g * int8::group_bytes(q4);
@@ -750,8 +801,139 @@ fn q4_ymm_avx2_bits() {
 }
 
 #[test]
-fn int8_ymm_vnni_bits() {
+fn int8_ymm_bits() {
     ymm_bits(false);
+}
+
+/// The former int8 AVX2 step (`YmmDot::Avx2`, `HERBERT_INT8_AVX2_SAT=1`), on the extremes of
+/// `int8_ymm_bits`: bit for bit the scalar model that saturates each pair to `i16`
+/// (`ymm_reference_with(.., saturate)`), and how many outputs differ from the exact reference.
+/// The saturation is then the whole difference.
+#[test]
+fn int8_ymm_avx2_sat_control() {
+    use super::gemm_int8::YmmDot;
+    if !crate::core::isa::feature("avx2") {
+        return;
+    }
+    let (n, mut seed) = (48usize, 41u64);
+    for k in [32usize, 1024] {
+        let w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
+        let packed_rand = int8::pack_int8(&w, n, k);
+        let block = k / GROUP * int8::group_bytes(false);
+        let mut packed_ext = packed_rand.clone();
+        for b in 0..n / 16 {
+            for g in 0..k / GROUP {
+                let base = b * block + g * int8::group_bytes(false);
+                for (idx, byte) in packed_ext[base..base + 512].iter_mut().enumerate() {
+                    *byte = int8_extreme_byte(idx, b, g);
+                }
+            }
+        }
+        for (label, packed) in [("random", &packed_rand), ("extreme", &packed_ext)] {
+            for mr in 1..=super::gemm_int8::MAX_ROWS {
+                let a_src: Vec<u16> = if label == "extreme" {
+                    (0..mr * k)
+                        .map(|i| bf16(if (i / k + i / 64) % 2 == 0 { -1.0 } else { 1.0 }))
+                        .collect()
+                } else {
+                    (0..mr * k)
+                        .map(|i| bf16(rng(&mut seed) * if i % 53 == 0 { 30.0 } else { 2.0 }))
+                        .collect()
+                };
+                let a_q = quantize(&a_src, mr, k);
+                let spec = MicroKernelSpec {
+                    mr,
+                    nr: 16,
+                    k_pairs: k / 2,
+                    k_odd: false,
+                    lda_bytes: a_row_bytes(k),
+                    a_fmt: AFormat::Bf16,
+                    ldc_bytes: n * 4,
+                    n_tail: 16,
+                    out_bf16: false,
+                    opts: KernelOptions {
+                        neon: NeonOptions {
+                            w_int8: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    k_dynamic: false,
+                };
+                let got = run_blocks(
+                    &super::gemm_int8::emit_ymm(&spec, YmmDot::Avx2).unwrap(),
+                    &a_q,
+                    packed,
+                    n,
+                    block,
+                    mr,
+                    4,
+                );
+                let sat = ymm_reference_with(&a_q, packed, n, k, mr, false, false, true);
+                let exact = ymm_reference(&a_q, packed, n, k, mr, false, false);
+                assert_eq!(
+                    got, sat,
+                    "Avx2 k {k} {label} mr {mr}: not the saturating model"
+                );
+                let differ = got
+                    .chunks(4)
+                    .zip(exact.chunks(4))
+                    .filter(|(g, e)| g != e)
+                    .count();
+                println!(
+                    "int8 Avx2 (former step) k {k} {label} mr {mr}: = saturating model, {differ} / {} outputs differ from the exact sums",
+                    mr * n
+                );
+                if label == "extreme" {
+                    assert!(differ > 0, "the extremes must saturate the former step");
+                }
+            }
+        }
+    }
+}
+
+/// A digest (FNV-1a) of the bytes `emit_ymm` gives for every form, row count and output, int8 and
+/// Q4, `K` 1 024: run on two trees, the lines of the forms that must not change are compared.
+#[test]
+fn ymm_emit_digest() {
+    use super::gemm_int8::YmmDot;
+    let k = 1024usize;
+    for q4 in [false, true] {
+        for dot in [YmmDot::Vnni, YmmDot::Avx2, YmmDot::Avx2Words] {
+            for mr in 1..=super::gemm_int8::MAX_ROWS {
+                for out_bf16 in [false, true] {
+                    let spec = MicroKernelSpec {
+                        mr,
+                        nr: 16,
+                        k_pairs: k / 2,
+                        k_odd: false,
+                        lda_bytes: a_row_bytes(k),
+                        a_fmt: AFormat::Bf16,
+                        ldc_bytes: 48 * if out_bf16 { 2 } else { 4 },
+                        n_tail: 16,
+                        out_bf16,
+                        opts: KernelOptions {
+                            neon: NeonOptions {
+                                w_int8: true,
+                                w_q4: q4,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        k_dynamic: false,
+                    };
+                    let bytes = super::gemm_int8::emit_ymm(&spec, dot).unwrap();
+                    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                    });
+                    println!(
+                        "digest q4 {q4} {dot:?} mr {mr} bf16 {out_bf16}: {} bytes {h:016x}",
+                        bytes.len()
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// `cargo test --release --lib q4_ymm_dot_speed -- --ignored --nocapture`: the `ymm` kernel's dot
@@ -827,4 +1009,77 @@ fn q4_ymm_dot_speed() {
         super::gemm_int8::name(true),
         4096.0 * 4096.0 * 300.0 / ymm.as_secs_f64() / 1e9
     );
+}
+
+/// `cargo test --release --lib int8_ymm_dot_speed -- --ignored --nocapture`: the int8 `ymm` kernel,
+/// one and two rows, weights L1-resident (sixteen columns, `K` 1 024, 120 rows), with the former
+/// saturating step (`Avx2`), the exact one (`Avx2Sign`), the exact one without its `vpxor` on
+/// weights packed as signed codes (`Avx2SignedPack`, timing only) and `vpdpbusd` where the machine
+/// has it. Five runs of 4 000 passes each, the best kept, then the same order again.
+#[test]
+#[ignore = "a speed measurement, run by hand"]
+fn int8_ymm_dot_speed() {
+    use super::gemm_int8::YmmDot;
+    let (n, k, reps) = (16usize, 1024usize, 4_000usize);
+    let mut seed = 3u64;
+    let w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
+    let packed = int8::pack_int8(&w, n, k);
+    let a_src: Vec<u16> = (0..120 * k).map(|_| bf16(rng(&mut seed))).collect();
+    let a_q = quantize(&a_src, 120, k);
+    let mut c = vec![0u16; 120 * n];
+    let mut dots = vec![YmmDot::Avx2, YmmDot::Avx2Sign, YmmDot::Avx2SignedPack];
+    if crate::core::isa::feature("avxvnni") {
+        dots.push(YmmDot::Vnni);
+    }
+    for pass in 0..2 {
+        for &dot in &dots {
+            for mr in [1usize, 2] {
+                let spec = MicroKernelSpec {
+                    mr,
+                    nr: 16,
+                    k_pairs: k / 2,
+                    k_odd: false,
+                    lda_bytes: a_row_bytes(k),
+                    a_fmt: AFormat::Bf16,
+                    ldc_bytes: n * 2,
+                    n_tail: 16,
+                    out_bf16: true,
+                    opts: KernelOptions {
+                        neon: NeonOptions {
+                            w_int8: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    k_dynamic: false,
+                };
+                let bytes = super::gemm_int8::emit_ymm(&spec, dot).unwrap();
+                let page = exec(&bytes);
+                let call: unsafe extern "sysv64" fn(*const u8, *const u8, *mut u8) =
+                    unsafe { std::mem::transmute(page.as_ptr()) };
+                let mut best = std::time::Duration::from_secs(3600);
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        for r in (0..120).step_by(mr) {
+                            unsafe {
+                                call(
+                                    a_q.as_ptr().add(r * a_row_bytes(k)),
+                                    packed.as_ptr(),
+                                    c.as_mut_ptr().add(r * n).cast(),
+                                )
+                            };
+                        }
+                    }
+                    best = best.min(t.elapsed());
+                }
+                let macs = (120 * n * k * reps) as f64;
+                println!(
+                    "pass {pass} int8 {dot:?} {mr} rows, hot: {:.2} GMAC/s ({} bytes)",
+                    macs / best.as_secs_f64() / 1e9,
+                    bytes.len()
+                );
+            }
+        }
+    }
 }

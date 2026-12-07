@@ -38,12 +38,25 @@
 //!   epilogue the same instructions, the output the same bits (test `q4_ymm_avx2_bits`).
 //!   `HERBERT_Q4_AVX2_I32=1` takes the three-instruction step below instead (the control: the same
 //!   bits).
-//! * **int8** ([`YmmDot::Avx2`]): `vpmaddubsw` + `vpmaddwd(ones)` + `vpaddd` per step. A code `q +
-//!   128` reaches 255 and `2·255·127` exceeds 32 767: the pair saturates, as in the SSE4.2 kernel —
-//!   **approximate**, kept for `--int8` without VNNI, not the bits of `vpdpbusd`.
+//! * **int8** ([`YmmDot::Avx2Sign`], the default): the offset code `u = q + 128` cannot go to
+//!   `vpmaddubsw` as is: with `u` near 128 (a weight near zero) and two adjacent activations near
+//!   127 the pair is already `2·128·127 = 32 512`, and any `u > 129` against two activations of 127
+//!   exceeds 32 767 and saturates. So the step works on the signed code instead: `q = u ^ 0x80` and
+//!   `|q|` (`vpabsb`) once per load, then per row `vpsignb p, a, q` (the activation times the sign
+//!   of `q`, zero where `q` is zero) and `vpmaddubsw p, |q|, p`: a pair is `|q0|·a0' + |q1|·a1'` with
+//!   `|q| ≤ 128` (the packer clamps to ±127; `0x00`, `q = −128`, still gives `|q| = 128` as an
+//!   unsigned byte) and `|a| ≤ 127` (the quantizer, `execution/int8.rs`), at most `2·128·127 = 32
+//!   512 < 32 767`: nothing saturates. `vpmaddwd(ones)` + `vpaddd` as before. The sums are `Σ q·a`
+//!   directly, so the epilogue skips the `offset · Σ a` correction; the int32 sums are those of
+//!   `vpdpbusd` minus the offset term, the f32 epilogue the same instructions, the output the same
+//!   bits (test `int8_ymm_bits`).
+//! * int8, `HERBERT_INT8_AVX2_SAT=1` ([`YmmDot::Avx2`]): the former step, `vpmaddubsw` on `u = q +
+//!   128` + `vpmaddwd(ones)` + `vpaddd`: the pair saturates (above), as in the SSE4.2 kernel. Kept
+//!   as the control of the measurement, not the bits of `vpdpbusd`.
 //!
 //! Registers: those of the VNNI kernel, plus `ones` (sixteen-bit 1) in `ymm14` and the product in
-//! `ymm15`.
+//! `ymm15`; `Avx2Sign`: `0x80` bytes in `ymm11`, `|q|` in `ymm12`/`ymm13` (the Q4 registers, free
+//! in int8).
 //!
 //! ## AVX-512 (`avx512vnni` and `avx512bw`): up to [`ZMM_ROWS`] rows
 //!
@@ -92,18 +105,32 @@ pub enum YmmDot {
     Vnni,
     /// AVX2: `vpmaddubsw`, `vpmaddwd(ones)`, `vpaddd` per step (int8: saturates; Q4: exact).
     Avx2,
+    /// AVX2, int8 only: the signed code `q = u ^ 0x80` and `|q|` per load, `vpsignb`,
+    /// `vpmaddubsw(|q|)`, `vpmaddwd(ones)`, `vpaddd` per step, no offset in the epilogue (exact).
+    Avx2Sign,
+    /// Timing only (tests): the step of `Avx2Sign` on weights already packed as signed codes, no
+    /// `vpxor`; no packer writes them, so its sums are not the right ones.
+    #[cfg(test)]
+    Avx2SignedPack,
     /// AVX2, Q4 only: `vpmaddubsw`, `vpaddw` per step into 16-bit lanes, one `vpmaddwd(ones)` per
     /// group (exact).
     Avx2Words,
 }
 
 /// The `ymm` kernel's dot product on this machine: `vpdpbusd` with AVX-VNNI, else AVX2
-/// (`HERBERT_Q4_AVX2_I32=1`: Q4 with the three-instruction step, the control).
+/// (`HERBERT_Q4_AVX2_I32=1`: Q4 with the three-instruction step, the control;
+/// `HERBERT_INT8_AVX2_SAT=1`: int8 with the former saturating step, the control).
 pub fn ymm_dot(q4: bool) -> YmmDot {
     if crate::core::isa::feature("avxvnni") {
         YmmDot::Vnni
-    } else if q4 && std::env::var_os("HERBERT_Q4_AVX2_I32").is_none() {
-        YmmDot::Avx2Words
+    } else if q4 {
+        if std::env::var_os("HERBERT_Q4_AVX2_I32").is_none() {
+            YmmDot::Avx2Words
+        } else {
+            YmmDot::Avx2
+        }
+    } else if std::env::var_os("HERBERT_INT8_AVX2_SAT").is_none() {
+        YmmDot::Avx2Sign
     } else {
         YmmDot::Avx2
     }
@@ -124,6 +151,9 @@ pub fn name(q4: bool) -> &'static str {
         match ymm_dot(q4) {
             YmmDot::Vnni => "ymm AVX-VNNI",
             YmmDot::Avx2 => "ymm AVX2 (vpmaddubsw + vpmaddwd per step)",
+            YmmDot::Avx2Sign => "ymm AVX2 (vpsignb + vpmaddubsw + vpmaddwd per step, signed codes)",
+            #[cfg(test)]
+            YmmDot::Avx2SignedPack => "ymm AVX2 (signed step on signed packing, timing only)",
             YmmDot::Avx2Words => "ymm AVX2 (vpmaddubsw, 16-bit sums per group)",
         }
     }
@@ -220,17 +250,29 @@ fn assemble(spec: &MicroKernelSpec) -> std::result::Result<Vec<u8>, IcedError> {
     }
 }
 
+/// Does `dot` sum the signed codes (`Avx2Sign`: no offset in the epilogue)?
+fn signed_step(dot: YmmDot) -> bool {
+    match dot {
+        YmmDot::Avx2Sign => true,
+        #[cfg(test)]
+        YmmDot::Avx2SignedPack => true,
+        _ => false,
+    }
+}
+
 fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<u8>, IcedError> {
     let mr = spec.mr;
     let k = 2 * spec.k_pairs;
     let groups = k / GROUP;
     let q4 = spec.opts.neon.w_q4;
-    // 16-bit sums only where they cannot saturate (module documentation): Q4.
-    let dot = if dot == YmmDot::Avx2Words && !q4 {
-        YmmDot::Avx2
-    } else {
-        dot
+    // 16-bit sums only where they cannot saturate (module documentation): Q4. The signed codes
+    // only for int8 (Q4 codes are `≤ 15`: exact as they are).
+    let dot = match dot {
+        YmmDot::Avx2Words if !q4 => YmmDot::Avx2,
+        d if q4 && signed_step(d) => YmmDot::Avx2,
+        d => d,
     };
+    let signed = signed_step(dot);
     let (ones, p) = (YMM[14], YMM[15]);
     let ldc = spec.ldc_bytes;
     let facc = |i: usize, j: usize| YMM[2 * i + j];
@@ -260,6 +302,11 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         asm.vmovd(XMM[14], eax)?;
         asm.vpbroadcastd(ones, XMM[14])?;
     }
+    if dot == YmmDot::Avx2Sign {
+        asm.mov(eax, 0x8080_8080u32)?;
+        asm.vmovd(XMM[11], eax)?;
+        asm.vpbroadcastd(mask, XMM[11])?;
+    }
     let mut top = asm.create_label();
     asm.mov(ecx, groups as u32)?;
     asm.set_label(&mut top)?;
@@ -269,7 +316,7 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         }
     }
     // One step: `u0`/`u1` the weights of rows 0..7 and 8..15, `step` the index of the four bytes of
-    // `A`.
+    // `A`. `Avx2Sign`: `u0`/`u1` hold the signed codes `q`, `h0`/`h1` their absolute values.
     let step = |asm: &mut CodeAssembler,
                 u0: AsmRegisterYmm,
                 u1: AsmRegisterYmm,
@@ -288,6 +335,12 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
                     YmmDot::Avx2Words => {
                         asm.vpmaddubsw(p, u, t)?;
                         asm.vpaddw(iacc(i, j), iacc(i, j), p)?;
+                    }
+                    _ => {
+                        asm.vpsignb(p, t, u)?;
+                        asm.vpmaddubsw(p, [h0, h1][j], p)?;
+                        asm.vpmaddwd(p, p, ones)?;
+                        asm.vpaddd(iacc(i, j), iacc(i, j), p)?;
                     }
                 }
             }
@@ -312,6 +365,14 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         for s in 0..8usize {
             asm.vmovdqu(w0, ymmword_ptr(rsi + (s * 64) as i32))?;
             asm.vmovdqu(w1, ymmword_ptr(rsi + (s * 64 + 32) as i32))?;
+            if signed {
+                if dot == YmmDot::Avx2Sign {
+                    asm.vpxor(w0, w0, mask)?;
+                    asm.vpxor(w1, w1, mask)?;
+                }
+                asm.vpabsb(h0, w0)?;
+                asm.vpabsb(h1, w1)?;
+            }
             step(&mut asm, w0, w1, s)?;
         }
         asm.add(rsi, 512)?;
@@ -327,10 +388,15 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
                 asm.vpmaddwd(iacc(i, j), iacc(i, j), ones)?;
             }
         }
-        asm.vpbroadcastd(t, dword_ptr(metas[i] + 4))?;
-        asm.vpslld(t, t, if q4 { 3u32 } else { 7u32 })?;
+        // `Avx2Sign` summed the signed codes: no offset to remove.
+        if !signed {
+            asm.vpbroadcastd(t, dword_ptr(metas[i] + 4))?;
+            asm.vpslld(t, t, if q4 { 3u32 } else { 7u32 })?;
+        }
         for j in 0..2 {
-            asm.vpsubd(iacc(i, j), iacc(i, j), t)?;
+            if !signed {
+                asm.vpsubd(iacc(i, j), iacc(i, j), t)?;
+            }
             asm.vcvtdq2ps(iacc(i, j), iacc(i, j))?;
         }
         asm.vbroadcastss(u, dword_ptr(metas[i]))?;
