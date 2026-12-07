@@ -96,7 +96,8 @@ fn quantizer_matches_reference() {
 }
 
 fn gemm_check(q4: bool) {
-    // Every form this machine selects, int8 without VNNI included (`YmmDot::Avx2Sign`, exact).
+    // Every form this machine selects, int8 without VNNI included (`YmmDot::Avx2Sign`, exact), on
+    // the packing this machine selects (`int8_offset`).
     if !super::gemm_int8::available() {
         return;
     }
@@ -108,6 +109,7 @@ fn gemm_check(q4: bool) {
     } else {
         int8::pack_int8(&w, n, k)
     };
+    let offset = if int8::int8_offset() { 0x80 } else { 0x00 };
     let block = k / GROUP * int8::group_bytes(q4);
     for mr in 1..=super::gemm_int8::max_rows() {
         for out_bf16 in [false, true] {
@@ -165,7 +167,8 @@ fn gemm_check(q4: bool) {
                                 i32::from(if kk % 8 >= 4 { byte >> 4 } else { byte & 0xf }) - 8
                             } else {
                                 i32::from(
-                                    (packed[base + (kk / 4) * 64 + lane * 4 + kk % 4] ^ 0x80) as i8,
+                                    (packed[base + (kk / 4) * 64 + lane * 4 + kk % 4] ^ offset)
+                                        as i8,
                                 )
                             };
                             dot += qw * i32::from(arow[g * 32 + kk] as i8);
@@ -205,10 +208,11 @@ fn gemm_check_sse42(q4: bool) {
     let (n, k) = (48usize, 96usize);
     let mut seed = if q4 { 5 } else { 11 };
     let w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
+    // The SSE4.2 kernel reads offset codes (`int8_offset` under `--int8-sse42`).
     let packed = if q4 {
         int8::pack_q4(&w, n, k)
     } else {
-        int8::pack_int8(&w, n, k)
+        int8::pack_int8_as(&w, n, k, true)
     };
     let block = k / GROUP * int8::group_bytes(q4);
     // SSE4.2 kernel is one row only (sixteen xmm would be needed for two).
@@ -669,8 +673,8 @@ fn ymm_reference_with(
 
 /// The `ymm` kernel's dot products this machine can run: `vpdpbusd` with AVX-VNNI, the AVX2 forms
 /// always (the engine's floor). int8: the AVX2 form this machine selects without VNNI
-/// (`ymm_dot`), `Avx2Sign` on a VNNI machine; the former saturating `Avx2` has its own test
-/// (`int8_ymm_avx2_sat_control`).
+/// (`ymm_dot`), `Avx2Sign` on a VNNI machine, and `Avx2SignXor` (the same step on offset codes);
+/// the former saturating `Avx2` has its own test (`int8_ymm_avx2_sat_control`).
 fn ymm_dots(q4: bool) -> Vec<super::gemm_int8::YmmDot> {
     use super::gemm_int8::YmmDot;
     let mut dots = Vec::new();
@@ -685,9 +689,27 @@ fn ymm_dots(q4: bool) -> Vec<super::gemm_int8::YmmDot> {
                 YmmDot::Vnni => dots.push(YmmDot::Avx2Sign),
                 d => dots.push(d),
             }
+            dots.push(YmmDot::Avx2SignXor);
         }
     }
     dots
+}
+
+/// The int8 weights `packed` (offset codes `q + 128`, `n_blocks` R16 blocks of `k`) as the signed
+/// packing stores them: each code byte `^ 0x80`, the scales as they are. Padding rows become `q =
+/// −128` here where `pack_int8_as(.., false)` leaves `0`: both have a zero scale.
+fn int8_to_signed(packed: &[u8], n_blocks: usize, k: usize) -> Vec<u8> {
+    let mut out = packed.to_vec();
+    let block = k / GROUP * int8::GROUP_BYTES;
+    for b in 0..n_blocks {
+        for g in 0..k / GROUP {
+            let base = b * block + g * int8::GROUP_BYTES;
+            for byte in &mut out[base..base + 512] {
+                *byte ^= 0x80;
+            }
+        }
+    }
+    out
 }
 
 /// int8 weights at the bounds, as packed bytes `u = q + 128`: `0xff` (`q = 127`), `0x00` (`q =
@@ -714,10 +736,11 @@ fn ymm_bits(q4: bool) {
         let w: Vec<u16> = (0..n * k)
             .map(|i| bf16(rng(&mut seed) * if i % 89 == 0 { 25.0 } else { 1.0 }))
             .collect();
+        // Offset codes, as the reference reads them; `int8_to_signed` for a form that reads signed.
         let mut packed = if q4 {
             int8::pack_q4(&w, n, k)
         } else {
-            int8::pack_int8(&w, n, k)
+            int8::pack_int8_as(&w, n, k, true)
         };
         let block = k / GROUP * int8::group_bytes(q4);
         for extreme in [false, true] {
@@ -773,11 +796,21 @@ fn ymm_bits(q4: bool) {
                         k_dynamic: false,
                     };
                     let want = ymm_reference(&a_q, &packed, n, k, mr, q4, out_bf16);
+                    let signed = if q4 {
+                        Vec::new()
+                    } else {
+                        int8_to_signed(&packed, n / 16, k)
+                    };
                     for &dot in &dots {
+                        let input = if !q4 && super::gemm_int8::reads_signed(dot) {
+                            &signed
+                        } else {
+                            &packed
+                        };
                         let got = run_blocks(
                             &super::gemm_int8::emit_ymm(&spec, dot).unwrap(),
                             &a_q,
-                            &packed,
+                            input,
                             n,
                             block,
                             mr,
@@ -805,6 +838,103 @@ fn int8_ymm_bits() {
     ymm_bits(false);
 }
 
+/// The same weights packed both ways (`pack_int8_as`, offset `q + 128` and signed `q`; 40 rows, so
+/// eight padding rows): the codes of the real rows differ by `0x80` only and the scales are equal;
+/// then the kernel on each packing, bit for bit: `Avx2Sign` on the signed one against
+/// `Avx2SignXor` (and `vpdpbusd` where the machine has it) on the offset one, and both against the
+/// exact reference, one and two rows, f32 and bf16 out, `K` from one group to 4 096.
+#[test]
+fn int8_signed_pack_same_bits() {
+    use super::gemm_int8::YmmDot;
+    if !crate::core::isa::feature("avx2") {
+        return;
+    }
+    let (rows, n) = (40usize, 48usize);
+    let mut seed = 43u64;
+    let mut cases = 0;
+    for k in [32usize, 96, 1024, 4096] {
+        let w: Vec<u16> = (0..rows * k)
+            .map(|i| bf16(rng(&mut seed) * if i % 89 == 0 { 25.0 } else { 1.0 }))
+            .collect();
+        let offset = int8::pack_int8_as(&w, rows, k, true);
+        let signed = int8::pack_int8_as(&w, rows, k, false);
+        assert_eq!(offset.len(), signed.len());
+        let block = k / GROUP * int8::GROUP_BYTES;
+        for b in 0..n / 16 {
+            for g in 0..k / GROUP {
+                let base = b * block + g * int8::GROUP_BYTES;
+                for lane in 0..16 {
+                    let real = b * 16 + lane < rows;
+                    for s in 0..8 {
+                        for kk in 0..4 {
+                            let at = base + s * 64 + (lane / 4) * 16 + (lane % 4) * 4 + kk;
+                            let want = if real { offset[at] ^ 0x80 } else { 0 };
+                            assert_eq!(signed[at], want, "k {k} block {b} group {g} lane {lane}");
+                        }
+                    }
+                    let sw = base + 512 + 4 * lane;
+                    assert_eq!(
+                        offset[sw..sw + 4],
+                        signed[sw..sw + 4],
+                        "scale k {k} lane {lane}"
+                    );
+                }
+            }
+        }
+        let mut others = vec![YmmDot::Avx2SignXor];
+        if crate::core::isa::feature("avxvnni") {
+            others.push(YmmDot::Vnni);
+        }
+        for mr in 1..=super::gemm_int8::MAX_ROWS {
+            for out_bf16 in [false, true] {
+                let a_src: Vec<u16> = (0..mr * k)
+                    .map(|i| bf16(rng(&mut seed) * if i % 53 == 0 { 30.0 } else { 2.0 }))
+                    .collect();
+                let a_q = quantize(&a_src, mr, k);
+                let es = if out_bf16 { 2 } else { 4 };
+                let spec = MicroKernelSpec {
+                    mr,
+                    nr: 16,
+                    k_pairs: k / 2,
+                    k_odd: false,
+                    lda_bytes: a_row_bytes(k),
+                    a_fmt: AFormat::Bf16,
+                    ldc_bytes: n * es,
+                    n_tail: 16,
+                    out_bf16,
+                    opts: KernelOptions {
+                        neon: NeonOptions {
+                            w_int8: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    k_dynamic: false,
+                };
+                let run = |dot: YmmDot, packed: &[u8]| {
+                    let bytes = super::gemm_int8::emit_ymm(&spec, dot).unwrap();
+                    run_blocks(&bytes, &a_q, packed, n, block, mr, es)
+                };
+                let got = run(YmmDot::Avx2Sign, &signed);
+                let want = ymm_reference(&a_q, &offset, n, k, mr, false, out_bf16);
+                assert_eq!(
+                    got, want,
+                    "Avx2Sign k {k} mr {mr} bf16 {out_bf16}: reference"
+                );
+                for &dot in &others {
+                    assert_eq!(
+                        got,
+                        run(dot, &offset),
+                        "Avx2Sign on signed codes, {dot:?} on offset codes, k {k} mr {mr} bf16 {out_bf16}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+    }
+    println!("int8_signed_pack_same_bits: {cases} comparisons bit for bit");
+}
+
 /// The former int8 AVX2 step (`YmmDot::Avx2`, `HERBERT_INT8_AVX2_SAT=1`), on the extremes of
 /// `int8_ymm_bits`: bit for bit the scalar model that saturates each pair to `i16`
 /// (`ymm_reference_with(.., saturate)`), and how many outputs differ from the exact reference.
@@ -818,7 +948,7 @@ fn int8_ymm_avx2_sat_control() {
     let (n, mut seed) = (48usize, 41u64);
     for k in [32usize, 1024] {
         let w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
-        let packed_rand = int8::pack_int8(&w, n, k);
+        let packed_rand = int8::pack_int8_as(&w, n, k, true);
         let block = k / GROUP * int8::group_bytes(false);
         let mut packed_ext = packed_rand.clone();
         for b in 0..n / 16 {
@@ -899,7 +1029,13 @@ fn ymm_emit_digest() {
     use super::gemm_int8::YmmDot;
     let k = 1024usize;
     for q4 in [false, true] {
-        for dot in [YmmDot::Vnni, YmmDot::Avx2, YmmDot::Avx2Words] {
+        for dot in [
+            YmmDot::Vnni,
+            YmmDot::Avx2,
+            YmmDot::Avx2Words,
+            YmmDot::Avx2Sign,
+            YmmDot::Avx2SignXor,
+        ] {
             for mr in 1..=super::gemm_int8::MAX_ROWS {
                 for out_bf16 in [false, true] {
                     let spec = MicroKernelSpec {
@@ -1013,9 +1149,10 @@ fn q4_ymm_dot_speed() {
 
 /// `cargo test --release --lib int8_ymm_dot_speed -- --ignored --nocapture`: the int8 `ymm` kernel,
 /// one and two rows, weights L1-resident (sixteen columns, `K` 1 024, 120 rows), with the former
-/// saturating step (`Avx2`), the exact one (`Avx2Sign`), the exact one without its `vpxor` on
-/// weights packed as signed codes (`Avx2SignedPack`, timing only) and `vpdpbusd` where the machine
-/// has it. Five runs of 4 000 passes each, the best kept, then the same order again.
+/// saturating step (`Avx2`), the exact one on offset codes with a `vpxor` per load
+/// (`Avx2SignXor`), the exact one on weights packed as signed codes (`Avx2Sign`, the default without
+/// VNNI) and `vpdpbusd` where the machine has it. Five runs of 4 000 passes each, the best kept,
+/// then the same order again.
 #[test]
 #[ignore = "a speed measurement, run by hand"]
 fn int8_ymm_dot_speed() {
@@ -1023,11 +1160,12 @@ fn int8_ymm_dot_speed() {
     let (n, k, reps) = (16usize, 1024usize, 4_000usize);
     let mut seed = 3u64;
     let w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
-    let packed = int8::pack_int8(&w, n, k);
+    let offset = int8::pack_int8_as(&w, n, k, true);
+    let signed = int8::pack_int8_as(&w, n, k, false);
     let a_src: Vec<u16> = (0..120 * k).map(|_| bf16(rng(&mut seed))).collect();
     let a_q = quantize(&a_src, 120, k);
     let mut c = vec![0u16; 120 * n];
-    let mut dots = vec![YmmDot::Avx2, YmmDot::Avx2Sign, YmmDot::Avx2SignedPack];
+    let mut dots = vec![YmmDot::Avx2, YmmDot::Avx2SignXor, YmmDot::Avx2Sign];
     if crate::core::isa::feature("avxvnni") {
         dots.push(YmmDot::Vnni);
     }
@@ -1054,6 +1192,11 @@ fn int8_ymm_dot_speed() {
                     k_dynamic: false,
                 };
                 let bytes = super::gemm_int8::emit_ymm(&spec, dot).unwrap();
+                let packed = if super::gemm_int8::reads_signed(dot) {
+                    &signed
+                } else {
+                    &offset
+                };
                 let page = exec(&bytes);
                 let call: unsafe extern "sysv64" fn(*const u8, *const u8, *mut u8) =
                     unsafe { std::mem::transmute(page.as_ptr()) };

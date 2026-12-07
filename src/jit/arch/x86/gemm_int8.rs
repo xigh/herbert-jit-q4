@@ -4,7 +4,8 @@
 //!
 //! `vpdpbusd acc, u, s` multiplies groups of four unsigned bytes of `u` with four signed bytes of
 //! `s` and adds them into 32-bit lanes. The weights are the unsigned operand, offset to unsigned at
-//! packing (int8: `q + 128`; Q4: `q + 8`, two codes per byte), the activations the signed one,
+//! packing (int8: `q + 128`, except for the AVX2 step without VNNI below; Q4: `q + 8`, two codes
+//! per byte), the activations the signed one,
 //! broadcast four bytes at a time. What the offset adds, `offset · Σ x` over the group, is removed
 //! with the int32 sum of the codes of the group that the quantizing node stored after the f32 scale
 //! (`offset = 128` or `8`: a shift by 7 or 3).
@@ -41,22 +42,25 @@
 //! * **int8** ([`YmmDot::Avx2Sign`], the default): the offset code `u = q + 128` cannot go to
 //!   `vpmaddubsw` as is: with `u` near 128 (a weight near zero) and two adjacent activations near
 //!   127 the pair is already `2·128·127 = 32 512`, and any `u > 129` against two activations of 127
-//!   exceeds 32 767 and saturates. So the step works on the signed code instead: `q = u ^ 0x80` and
-//!   `|q|` (`vpabsb`) once per load, then per row `vpsignb p, a, q` (the activation times the sign
-//!   of `q`, zero where `q` is zero) and `vpmaddubsw p, |q|, p`: a pair is `|q0|·a0' + |q1|·a1'` with
-//!   `|q| ≤ 128` (the packer clamps to ±127; `0x00`, `q = −128`, still gives `|q| = 128` as an
-//!   unsigned byte) and `|a| ≤ 127` (the quantizer, `execution/int8.rs`), at most `2·128·127 = 32
-//!   512 < 32 767`: nothing saturates. `vpmaddwd(ones)` + `vpaddd` as before. The sums are `Σ q·a`
-//!   directly, so the epilogue skips the `offset · Σ a` correction; the int32 sums are those of
-//!   `vpdpbusd` minus the offset term, the f32 epilogue the same instructions, the output the same
-//!   bits (test `int8_ymm_bits`).
+//!   exceeds 32 767 and saturates. So the step works on the signed code instead, which the packer
+//!   stores as is on such a machine (`q`, not `q + 128`: [`int8_signed_codes`],
+//!   `jit/int8.rs::int8_offset`): `|q|` (`vpabsb`) once per load, then per row `vpsignb p, a, q`
+//!   (the activation times the sign of `q`, zero where `q` is zero) and `vpmaddubsw p, |q|, p`: a
+//!   pair is `|q0|·a0' + |q1|·a1'` with `|q| ≤ 128` (the packer clamps to ±127, its padding rows are
+//!   `0`; `−128` would still give `|q| = 128` as an unsigned byte) and `|a| ≤ 127` (the quantizer,
+//!   `execution/int8.rs`), at most `2·128·127 = 32 512 < 32 767`: nothing saturates.
+//!   `vpmaddwd(ones)` + `vpaddd` as before. The sums are `Σ q·a` directly, so the epilogue skips the
+//!   `offset · Σ a` correction; the int32 sums are those of `vpdpbusd` minus the offset term, the
+//!   f32 epilogue the same instructions, the output the same bits (test `int8_ymm_bits`). The same
+//!   step on offset codes, with `q = u ^ 0x80` (`vpxor`) per load, is the test form
+//!   `Avx2SignXor`: the same bits from the other packing (test `int8_signed_pack_same_bits`).
 //! * int8, `HERBERT_INT8_AVX2_SAT=1` ([`YmmDot::Avx2`]): the former step, `vpmaddubsw` on `u = q +
 //!   128` + `vpmaddwd(ones)` + `vpaddd`: the pair saturates (above), as in the SSE4.2 kernel. Kept
 //!   as the control of the measurement, not the bits of `vpdpbusd`.
 //!
 //! Registers: those of the VNNI kernel, plus `ones` (sixteen-bit 1) in `ymm14` and the product in
-//! `ymm15`; `Avx2Sign`: `0x80` bytes in `ymm11`, `|q|` in `ymm12`/`ymm13` (the Q4 registers, free
-//! in int8).
+//! `ymm15`; `Avx2Sign`: `|q|` in `ymm12`/`ymm13` (the Q4 registers, free in int8), and for
+//! `Avx2SignXor` the `0x80` bytes in `ymm11`.
 //!
 //! ## AVX-512 (`avx512vnni` and `avx512bw`): up to [`ZMM_ROWS`] rows
 //!
@@ -105,13 +109,15 @@ pub enum YmmDot {
     Vnni,
     /// AVX2: `vpmaddubsw`, `vpmaddwd(ones)`, `vpaddd` per step (int8: saturates; Q4: exact).
     Avx2,
-    /// AVX2, int8 only: the signed code `q = u ^ 0x80` and `|q|` per load, `vpsignb`,
-    /// `vpmaddubsw(|q|)`, `vpmaddwd(ones)`, `vpaddd` per step, no offset in the epilogue (exact).
+    /// AVX2, int8 only, on weights packed as signed codes `q` ([`int8_signed_codes`]): `|q|` per
+    /// load, `vpsignb`, `vpmaddubsw(|q|)`, `vpmaddwd(ones)`, `vpaddd` per step, no offset in the
+    /// epilogue (exact).
     Avx2Sign,
-    /// Timing only (tests): the step of `Avx2Sign` on weights already packed as signed codes, no
-    /// `vpxor`; no packer writes them, so its sums are not the right ones.
+    /// Tests only: the step of `Avx2Sign` on the offset codes `u = q + 128`, `q = u ^ 0x80`
+    /// (`vpxor`) per load, the first form of the fix: the same bits as `Avx2Sign` on the signed
+    /// packing of the same weights.
     #[cfg(test)]
-    Avx2SignedPack,
+    Avx2SignXor,
     /// AVX2, Q4 only: `vpmaddubsw`, `vpaddw` per step into 16-bit lanes, one `vpmaddwd(ones)` per
     /// group (exact).
     Avx2Words,
@@ -136,6 +142,19 @@ pub fn ymm_dot(q4: bool) -> YmmDot {
     }
 }
 
+/// Does the int8 kernel this module emits on this machine read the weights as signed codes `q`
+/// (`Avx2Sign`: AVX2 without AVX-VNNI, not the `zmm` kernel, not `HERBERT_INT8_AVX2_SAT=1`) rather
+/// than offset ones `q + 128`? The packer (`jit/int8.rs::int8_offset`) asks the same question, so
+/// the two agree; `--int8-sse42` (another module, offset codes) is decided there.
+pub fn int8_signed_codes() -> bool {
+    !zmm() && reads_signed(ymm_dot(false))
+}
+
+/// Does `dot` read weights packed as signed codes?
+pub(crate) fn reads_signed(dot: YmmDot) -> bool {
+    dot == YmmDot::Avx2Sign
+}
+
 /// Can this machine run this module's kernels: AVX-512 VNNI, AVX-VNNI, or AVX2 + FMA (the engine's
 /// floor)?
 pub fn available() -> bool {
@@ -151,9 +170,11 @@ pub fn name(q4: bool) -> &'static str {
         match ymm_dot(q4) {
             YmmDot::Vnni => "ymm AVX-VNNI",
             YmmDot::Avx2 => "ymm AVX2 (vpmaddubsw + vpmaddwd per step)",
-            YmmDot::Avx2Sign => "ymm AVX2 (vpsignb + vpmaddubsw + vpmaddwd per step, signed codes)",
+            YmmDot::Avx2Sign => {
+                "ymm AVX2 (vpsignb + vpmaddubsw + vpmaddwd per step, weights packed as signed codes)"
+            }
             #[cfg(test)]
-            YmmDot::Avx2SignedPack => "ymm AVX2 (signed step on signed packing, timing only)",
+            YmmDot::Avx2SignXor => "ymm AVX2 (vpsignb step on offset codes, vpxor per load)",
             YmmDot::Avx2Words => "ymm AVX2 (vpmaddubsw, 16-bit sums per group)",
         }
     }
@@ -250,12 +271,21 @@ fn assemble(spec: &MicroKernelSpec) -> std::result::Result<Vec<u8>, IcedError> {
     }
 }
 
-/// Does `dot` sum the signed codes (`Avx2Sign`: no offset in the epilogue)?
+/// Does `dot` sum the signed codes (`Avx2Sign`, `Avx2SignXor`: no offset in the epilogue)?
 fn signed_step(dot: YmmDot) -> bool {
     match dot {
         YmmDot::Avx2Sign => true,
         #[cfg(test)]
-        YmmDot::Avx2SignedPack => true,
+        YmmDot::Avx2SignXor => true,
+        _ => false,
+    }
+}
+
+/// Does `dot` turn offset codes into signed ones on each load (`Avx2SignXor`, a `vpxor`)?
+fn xor_on_load(dot: YmmDot) -> bool {
+    match dot {
+        #[cfg(test)]
+        YmmDot::Avx2SignXor => true,
         _ => false,
     }
 }
@@ -302,7 +332,7 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         asm.vmovd(XMM[14], eax)?;
         asm.vpbroadcastd(ones, XMM[14])?;
     }
-    if dot == YmmDot::Avx2Sign {
+    if xor_on_load(dot) {
         asm.mov(eax, 0x8080_8080u32)?;
         asm.vmovd(XMM[11], eax)?;
         asm.vpbroadcastd(mask, XMM[11])?;
@@ -316,7 +346,8 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         }
     }
     // One step: `u0`/`u1` the weights of rows 0..7 and 8..15, `step` the index of the four bytes of
-    // `A`. `Avx2Sign`: `u0`/`u1` hold the signed codes `q`, `h0`/`h1` their absolute values.
+    // `A`. `Avx2Sign`, `Avx2SignXor`: `u0`/`u1` hold the signed codes `q`, `h0`/`h1` their absolute
+    // values.
     let step = |asm: &mut CodeAssembler,
                 u0: AsmRegisterYmm,
                 u1: AsmRegisterYmm,
@@ -366,7 +397,7 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
             asm.vmovdqu(w0, ymmword_ptr(rsi + (s * 64) as i32))?;
             asm.vmovdqu(w1, ymmword_ptr(rsi + (s * 64 + 32) as i32))?;
             if signed {
-                if dot == YmmDot::Avx2Sign {
+                if xor_on_load(dot) {
                     asm.vpxor(w0, w0, mask)?;
                     asm.vpxor(w1, w1, mask)?;
                 }

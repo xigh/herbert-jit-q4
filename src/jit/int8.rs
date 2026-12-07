@@ -26,8 +26,26 @@ pub const GROUP: usize = 32;
 /// x86-64 (`vpdpbusd`: unsigned weights × signed activations): the weight codes are offset to
 /// unsigned (int8: `q + 128`, Q4: `q + 8`, scale not divided by 16), and a group of an activation
 /// row carries, after its f32 scale, the int32 sum of its codes, from which the kernel removes the
-/// offset (`offset · sum`).
+/// offset (`offset · sum`). int8 except where [`int8_offset`] says otherwise.
 pub const X86: bool = cfg!(target_arch = "x86_64");
+
+/// Are the int8 weight codes stored offset (`q + 128`) rather than signed (`q`)? On x86-64, offset
+/// for every kernel that reads them so (`vpdpbusd`, `ymm` or `zmm`; `--int8-sse42`; the saturating
+/// control `HERBERT_INT8_AVX2_SAT=1`), signed for the AVX2 step without VNNI, which then skips a
+/// `vpxor` per load (`arch/x86/gemm_int8.rs::int8_signed_codes`, the same question the emitter
+/// asks). Signed elsewhere (`sdot`). Weights are packed at every start, never cached on disk: the
+/// layout is the one of the running process.
+pub fn int8_offset() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::jit::knobs::knobs().neon.w_sse42
+            || !crate::jit::arch::x86::gemm_int8::int8_signed_codes()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 /// Bytes of metadata per group of a row of quantized activations: the f32 scale, and on x86-64 the
 /// int32 sum.
 pub const A_META: usize = if X86 { 8 } else { 4 };
@@ -185,8 +203,13 @@ pub fn pack_q4(data: &[u16], n: usize, k: usize) -> Vec<u8> {
     out
 }
 
-/// The int8 form of [`pack`].
+/// The int8 form of [`pack`], codes offset or not as [`int8_offset`] says.
 pub fn pack_int8(data: &[u16], n: usize, k: usize) -> Vec<u8> {
+    pack_int8_as(data, n, k, int8_offset())
+}
+
+/// [`pack_int8`] with the codes offset (`q + 128`) or signed (`q`), whatever this machine runs.
+pub fn pack_int8_as(data: &[u16], n: usize, k: usize, offset: bool) -> Vec<u8> {
     let blocks = n.div_ceil(16);
     let groups = k / GROUP;
     let mut out = vec![0u8; blocks * groups * GROUP_BYTES];
@@ -210,7 +233,7 @@ pub fn pack_int8(data: &[u16], n: usize, k: usize) -> Vec<u8> {
                     let q = (f(b) * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
                     // step = i / 4, quad = lane / 4, row in quad = lane % 4, byte in step = i % 4.
                     out[base + (i / 4) * 64 + (lane / 4) * 16 + (lane % 4) * 4 + i % 4] =
-                        if X86 { (q as u8) ^ 0x80 } else { q as u8 };
+                        if offset { (q as u8) ^ 0x80 } else { q as u8 };
                 }
                 out[base + 512 + lane * 4..base + 512 + lane * 4 + 4]
                     .copy_from_slice(&scale.to_le_bytes());
