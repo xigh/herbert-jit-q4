@@ -25,6 +25,7 @@ pub mod qwen;
 pub mod sampler;
 pub mod template;
 pub mod textcall;
+pub mod textmark;
 pub mod toolcall;
 
 /// The model files the tests that need one read: under `$HERBERT_MODELS` (default `~/models`), the

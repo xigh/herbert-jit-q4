@@ -834,10 +834,13 @@ fn start_load(app: &Arc<App>, spec: Spec, add: bool) -> Result<(), String> {
         (models.push(&spec), previous)
     };
     previous.into_iter().for_each(unload);
-    spawn_load(app, key, spec).inspect_err(|e| app.set(key, Phase::Failed(e.clone())))
+    spawn_load(app, key, spec, false).inspect_err(|e| app.set(key, Phase::Failed(e.clone())))
 }
 
-/// The next model of the command line, if any and if no load is in progress.
+/// The next model of the command line, if any and if no load is in progress. The only model of the
+/// command line that fails to load ends the process (status 1, the reason on stderr): a server
+/// that cannot serve what it was started with must not wait behind a `/health` at 503 for good.
+/// With several, the others are still served and the failure is in `/health`, as before.
 fn start_queued(app: &Arc<App>) {
     let next = {
         let mut models = app.models.lock().unwrap();
@@ -854,15 +857,22 @@ fn start_queued(app: &Arc<App>) {
         })
     };
     if let Some((key, spec)) = next {
-        if let Err(e) = spawn_load(app, key, spec) {
-            eprintln!("[serve] {e}");
-            app.set(key, Phase::Failed(e));
+        if let Err(e) = spawn_load(app, key, spec, true) {
+            refused(&e);
         }
     }
 }
 
+/// A model of the command line refused: the reason, then exit status 1.
+fn refused(error: &str) -> ! {
+    eprintln!("error: {error}");
+    std::process::exit(1);
+}
+
 /// Loads the model of slot `key` on a thread of its own, which then runs the model's worker.
-fn spawn_load(app: &Arc<App>, key: u64, spec: Spec) -> Result<(), String> {
+/// `command_line`: a model of the command line, whose failure to load ends the process when it is
+/// the only one; one of `/models/load`, or one of several, leaves `/health` at 503 with the reason.
+fn spawn_load(app: &Arc<App>, key: u64, spec: Spec, command_line: bool) -> Result<(), String> {
     let shared = app.clone();
     let app = app.clone();
     // The models' lock held until the thread is stored in its slot: the thread cannot mark its
@@ -910,6 +920,9 @@ fn spawn_load(app: &Arc<App>, key: u64, spec: Spec) -> Result<(), String> {
                 }
                 Err(error) => {
                     eprintln!("[serve] {}: {error}", dir.display());
+                    if command_line && !app.o.several {
+                        refused(&format!("{}: {error}", dir.display()));
+                    }
                     app.set(key, Phase::Failed(error));
                     start_queued(&app);
                 }

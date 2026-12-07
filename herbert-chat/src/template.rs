@@ -331,6 +331,7 @@ impl Template {
                 | Family::Smol
                 | Family::Apertus
                 | Family::Chatml
+                | Family::Falcon
         ) {
             env.add_filter(
                 "tojson",
@@ -486,6 +487,13 @@ impl Template {
                 add_generation_prompt => add_generation_prompt,
                 enable_thinking => enable_thinking,
             },
+            // Falcon3's template closes the assistant's turns with `eos_token`.
+            Family::Falcon => minijinja::context! {
+                messages => JValue::from_serialize(&messages),
+                tools => tools.map(JValue::from_serialize),
+                eos_token => "<|endoftext|>",
+                add_generation_prompt => add_generation_prompt,
+            },
             Family::Qwen | Family::Qwen2 => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
                 tools => tools.map(JValue::from_serialize),
@@ -560,5 +568,39 @@ mod tests {
             q,
             "<|im_start|>user\nBonjour<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+    }
+
+    /// Falcon3's template (`conformance/templates/falcon3.jinja`, its `tokenizer_config.json`'s):
+    /// the turns as the template writes them, `eos_token` after an assistant's turn, the tools'
+    /// block, a call written back as JSON between the text markers, a tool's result.
+    #[test]
+    fn falcon3_template_renders_turns_and_tools() {
+        let t = Template::from_source(
+            include_str!("../conformance/templates/falcon3.jinja").to_string(),
+            Family::Falcon,
+        )
+        .unwrap();
+        let m = json!([
+            { "role": "system", "content": "S" },
+            { "role": "user", "content": "U" },
+            { "role": "assistant", "content": "A" },
+            { "role": "user", "content": "V" },
+        ]);
+        assert_eq!(
+            t.render(&m, None, false, true).unwrap(),
+            "<|system|>\nS\n<|user|>\nU\n<|assistant|>\nA<|endoftext|>\n<|user|>\nV\n<|assistant|>\n"
+        );
+        let tools = json!([{ "type": "function", "function": { "name": "get_weather", "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } }]);
+        let m = json!([
+            { "role": "user", "content": "Q" },
+            { "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" } }] },
+            { "role": "tool", "tool_call_id": "c1", "content": "18" },
+        ]);
+        let p = t.render(&m, Some(&tools), false, true).unwrap();
+        assert!(p.starts_with("<|system|>\nYou are a Falcon assistant skilled in function calling."));
+        assert!(p.contains("<tools>[\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_weather\""));
+        assert!(p.contains("respond normally without the tool_call tags.\n<|user|>\nQ\n\n<tool_call>\n[\n  {\n    \"id\": \"c1\""));
+        assert!(p.contains("\"arguments\": {\n        \"city\": \"Paris\"\n      }"));
+        assert!(p.ends_with("\n</tool_call><|endoftext|>\n<|assistant|>\n<tool_response>\n18\n</tool_response>\n<|assistant|>\n"));
     }
 }

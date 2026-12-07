@@ -129,6 +129,13 @@
     "apertus-v1.1-1.5b",
     "apertus-v1.1-4b"
    ]
+  },
+  "falcon3": {
+   "family": "falcon",
+   "models": [
+    "falcon3-1b-instruct",
+    "falcon3-3b-instruct"
+   ]
   }
  },
  "tools": {

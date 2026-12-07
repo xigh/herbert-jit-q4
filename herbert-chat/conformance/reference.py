@@ -14,7 +14,7 @@ import jinja2
 import transformers
 from transformers.utils.chat_template_utils import render_jinja_template
 
-BOS_EOS = {"gemma": ("<bos>", "<eos>"), "qwen": ("", "<|im_end|>"), "qwen2": ("", "<|im_end|>"), "granite": ("<|end_of_text|>", "<|end_of_text|>"), "mistral": ("<s>", "</s>"), "lfm2": ("<|startoftext|>", "<|im_end|>"), "lfm3": ("<|startoftext|>", "<|im_end|>"), "smol": ("<|begin_of_text|>", "<|im_end|>"), "apertus": ("<s>", "<SPECIAL_68>")}
+BOS_EOS = {"gemma": ("<bos>", "<eos>"), "qwen": ("", "<|im_end|>"), "qwen2": ("", "<|im_end|>"), "granite": ("<|end_of_text|>", "<|end_of_text|>"), "mistral": ("<s>", "</s>"), "lfm2": ("<|startoftext|>", "<|im_end|>"), "lfm3": ("<|startoftext|>", "<|im_end|>"), "smol": ("<|begin_of_text|>", "<|im_end|>"), "apertus": ("<s>", "<SPECIAL_68>"), "falcon": ("", "<|endoftext|>")}
 
 
 def normalise(messages):

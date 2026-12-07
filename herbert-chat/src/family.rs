@@ -3,7 +3,7 @@
 //! `eos` as `/props` gives them.
 
 use crate::error::{Error, Result};
-use crate::{gemma, qwen, Piece};
+use crate::{gemma, qwen, textmark, Piece};
 use serde_json::Value;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -51,6 +51,11 @@ pub enum Family {
     /// has them, a call in JSON (Hermes) between `<tool_call>` and `</tool_call>` when it has
     /// them, MiniCPM5's `<function name=…>` read in the content at the end.
     Chatml,
+    /// Falcon3 (`llama`, told apart by its template): `<|system|>`, `<|user|>`, `<|assistant|>`
+    /// turns, the assistant's closed by `<|endoftext|>`; no thinking block; a call as a JSON list
+    /// between `<tool_call>` and `</tool_call>`. None of these markers is a token of its own:
+    /// they are text, and the answer is split on the text (`textmark`).
+    Falcon,
 }
 
 impl Family {
@@ -71,6 +76,7 @@ impl Family {
         };
         match model_type {
             Some("apertus") => Family::Apertus,
+            Some("llama") if tagged_turns(model_dir) => Family::Falcon,
             Some("llama" | "nemotron") => Family::Chatml,
             // Qwen3 (Chocolatine 2 among its fine-tunes) speaks as Qwen3.5: the same markers, its
             // calls in JSON.
@@ -102,6 +108,7 @@ impl Family {
             Family::Smol => "smollm3",
             Family::Apertus => "apertus",
             Family::Chatml => "chatml",
+            Family::Falcon => "falcon3",
         }
     }
 
@@ -122,8 +129,20 @@ impl Family {
             Family::Smol => ("<|begin_of_text|>", "<|im_end|>"),
             Family::Apertus => ("<s>", "<SPECIAL_68>"),
             Family::Chatml => ("", "<|im_end|>"),
+            Family::Falcon => ("", "<|endoftext|>"),
         }
     }
+}
+
+/// Whether the chat template of `model_dir` writes Falcon3's turns (`<|assistant|>`, no ChatML
+/// `<|im_start|>`): a `llama` checkpoint that is not ChatML (MiniCPM5, baguettotron).
+fn tagged_turns(model_dir: &Path) -> bool {
+    let source = std::fs::read_to_string(model_dir.join("chat_template.jinja")).ok().or_else(|| {
+        let b = std::fs::read(model_dir.join("tokenizer_config.json")).ok()?;
+        let c: Value = serde_json::from_slice(&b).ok()?;
+        c["chat_template"].as_str().map(str::to_string)
+    });
+    source.is_some_and(|t| t.contains("<|assistant|>") && !t.contains("<|im_start|>"))
 }
 
 /// A family's tokens, read from the model's tokenizer.
@@ -290,6 +309,20 @@ impl Dialect {
                     markers: Some(markers),
                 }
             }
+            Family::Falcon => {
+                // The end of the turn (`eos_token`), with the checkpoint's `eos_token_id`.
+                let mut stops = vec![id("<|endoftext|>")?];
+                for &e in eos {
+                    if !stops.contains(&e) {
+                        stops.push(e);
+                    }
+                }
+                Dialect {
+                    family,
+                    stops,
+                    markers: None,
+                }
+            }
             Family::Lfm2 | Family::Lfm3 => {
                 let or_none = |s: &str| tokenizer.token_to_id(s).unwrap_or(u32::MAX);
                 let (call_open, call_close) = if family == Family::Lfm3 {
@@ -321,6 +354,10 @@ impl Dialect {
     /// repetition rule does not look inside a call (a loop inside one call's arguments is then
     /// the `max_tokens` cap's to bound).
     pub fn call_markers(&self) -> Option<(u32, u32)> {
+        // Falcon3's markers are text: no token to watch for.
+        if self.family == Family::Falcon {
+            return None;
+        }
         match &self.markers {
             None => Some((crate::gemma::TOOL_CALL_OPEN, crate::gemma::TOOL_CALL_CLOSE)),
             // Mistral's call has no closing token: left out, the watch would never resume after the
@@ -368,6 +405,9 @@ impl Dialect {
     /// The parser of the answer that follows `prompt`; `tools` (the request's) gives Qwen's
     /// parameters their types.
     pub fn parser(&self, tokenizer: &Tokenizer, tools: Option<&Value>, prompt: &[u32]) -> Parser {
+        if self.family == Family::Falcon {
+            return Parser::Text(textmark::OutputParser::after_prompt(tools, prompt));
+        }
         match self.markers {
             Some(m) => Parser::Qwen(qwen::OutputParser::after_prompt(m, tools, prompt)),
             None => Parser::Gemma(gemma::OutputParser::after_prompt(tokenizer, prompt)),
@@ -379,6 +419,8 @@ impl Dialect {
 pub enum Parser {
     Gemma(gemma::OutputParser),
     Qwen(qwen::OutputParser),
+    /// Falcon3: its markers are text.
+    Text(textmark::OutputParser),
 }
 
 impl Parser {
@@ -387,6 +429,7 @@ impl Parser {
         match self {
             Parser::Gemma(p) => p.push(tokenizer, id),
             Parser::Qwen(p) => p.push(tokenizer, id),
+            Parser::Text(p) => p.push(tokenizer, id),
         }
     }
 
@@ -403,6 +446,7 @@ impl Parser {
         match self {
             Parser::Gemma(p) => p.finish(tokenizer),
             Parser::Qwen(p) => p.finish(tokenizer),
+            Parser::Text(p) => p.finish(tokenizer),
         }
     }
 }

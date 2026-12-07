@@ -26,6 +26,7 @@ fn main() {
             Some("lfm3") => Family::Lfm3,
             Some("smol") => Family::Smol,
             Some("apertus") => Family::Apertus,
+            Some("falcon") => Family::Falcon,
             _ => Family::Gemma,
         };
         // Apertus: herbert-chat's own template (OpenAI messages), set against the checkpoint's on the
