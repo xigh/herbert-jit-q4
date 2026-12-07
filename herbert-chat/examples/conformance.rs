@@ -25,10 +25,18 @@ fn main() {
             Some("lfm2") => Family::Lfm2,
             Some("lfm3") => Family::Lfm3,
             Some("smol") => Family::Smol,
+            Some("apertus") => Family::Apertus,
             _ => Family::Gemma,
         };
-        let source = std::fs::read_to_string(format!("{dir}/{name}.jinja")).expect("template");
+        // Apertus: herbert-chat's own template (OpenAI messages), set against the checkpoint's on the
+        // linearised conversation by `reference.py`.
+        let source = if family == Family::Apertus {
+            herbert_chat::template::APERTUS_TEMPLATE.to_string()
+        } else {
+            std::fs::read_to_string(format!("{dir}/{name}.jinja")).expect("template")
+        };
         let template = match Template::from_source(source, family) {
+            Ok(t) if family == Family::Apertus => t.with_bos("<s>"),
             Ok(t) => t,
             Err(e) => {
                 results.insert(format!("{name}|*"), json!({ "error": e.to_string() }));

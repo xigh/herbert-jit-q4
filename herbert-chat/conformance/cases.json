@@ -121,6 +121,14 @@
    "models": [
     "smollm3-3b"
    ]
+  },
+  "apertus-v1.1": {
+   "family": "apertus",
+   "models": [
+    "apertus-v1.1-0.5b",
+    "apertus-v1.1-1.5b",
+    "apertus-v1.1-4b"
+   ]
   }
  },
  "tools": {

@@ -144,21 +144,25 @@ impl Engine {
                 adjusted.kernels.prefill_pass
             );
         }
-        // Apertus: int8 weights when 4-bit ones are asked. Its Q4 is not a port fault but the
-        // model's sensitivity: the Q4 of this engine simulated on transformers f32 (Ryzen 9
-        // 9900X, Apertus-v1.1-1.5B-Instruct, five prompts, last position) gives KL 1.29 and
-        // the top-1 wrong on 2 of 5, as the engine does; int8 activations play no part
-        // (1.31 without them), the MLP weights most (xIELU is quadratic): MLP in int8 0.12,
-        // Q4_0's grid and the head in int8 0.30, everything in int8 2.4e-3 (5/5). The MLP is 80 %
-        // of the projections, so the int8 form weighs about what a mixed one would (≈ 2.0
-        // GB against 1.9 GB). `HERBERT_APERTUS_Q4=1` keeps the 4-bit weights.
-        if config.as_ref().is_some_and(|c| c.model_type == "apertus")
-            && adjusted.kernels.neon.w_q4
-            && std::env::var("HERBERT_APERTUS_Q4").map_or(true, |v| v != "1")
-        {
-            adjusted.kernels.neon.w_q4 = false;
-            adjusted.kernels.neon.w_int8 = true;
-            eprintln!("[tuning] apertus: int8 weights instead of Q4 (its Q4 drifts: KL 1.3 against f32; HERBERT_APERTUS_Q4=1 keeps it)");
+        // Apertus: `--q4` loads 4-bit weights, as for every other model. Measured on 6 December
+        // 2026 (Ryzen 5 5500GT, AVX2 without VNNI, 2 × 1 020 positions against transformers bf16):
+        // KL fr/en of Q4 0.73/0.57 (0.5B), 0.51/0.40 (1.5B), 0.32/0.28 (4B), within 2 % of
+        // llama.cpp's Q4_0; the int8 form, which this engine used to load in its place, gave
+        // 0.76/0.66, 0.75/0.53 and 2.90/2.43, and decoded 40 to 45 % slower (on AVX2 without VNNI
+        // the int8 product goes through vpmaddubsw, which saturates in 16 bits). An earlier
+        // simulation (9900X, five prompts, last position only) had pointed the other way.
+        // `HERBERT_APERTUS_INT8=1` still loads int8 weights, to compare on VNNI or NEON machines.
+        // Either way the choice is said at load, in one `[weights]` line.
+        if config.as_ref().is_some_and(|c| c.model_type == "apertus") && adjusted.kernels.neon.w_q4 {
+            if std::env::var("HERBERT_APERTUS_INT8").is_ok_and(|v| v == "1") {
+                adjusted.kernels.neon.w_q4 = false;
+                adjusted.kernels.neon.w_int8 = true;
+                eprintln!(
+                    "[weights] Q4 asked, int8 loaded (HERBERT_APERTUS_INT8=1; 1.125 bytes per weight instead of 0.625)"
+                );
+            } else {
+                eprintln!("[weights] Q4 asked, Q4 loaded (HERBERT_APERTUS_INT8=1 loads int8 weights instead)");
+            }
         }
         let tuning = &adjusted;
         // The knobs of the emitters and of the pool, before either exists.

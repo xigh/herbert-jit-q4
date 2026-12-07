@@ -355,10 +355,11 @@ mod tests {
     }
 
     /// `Xielu` (Apertus) against `XIELUActivation._xielu_python` in f64, and `Relu2` (Nemotron)
-    /// against `max(x, 0)²`: within one bf16 step, unrolled and looped widths, both x86 arms.
+    /// against `max(x, 0)²`: within one bf16 step, unrolled and looped widths, every arm of the target (both x86
+    /// ones, NEON).
     #[test]
     fn xielu_and_relu2_are_the_reference() {
-        if select_isa().is_none() || !cfg!(target_arch = "x86_64") {
+        if select_isa().is_none() || cfg!(target_arch = "riscv64") {
             return;
         }
         // The parameters of a checkpoint (`αp = softplus(alpha_p)`, `αn = β + softplus(alpha_n)`),
@@ -424,7 +425,7 @@ mod tests {
     /// `LayerNorm1P` (Nemotron) against the reference in f64 with `(1 + g)`: within one bf16 step.
     #[test]
     fn layer_norm_1p_adds_one_to_the_weight() {
-        if select_isa().is_none() || !cfg!(target_arch = "x86_64") {
+        if select_isa().is_none() || cfg!(target_arch = "riscv64") {
             return;
         }
         for dim in [64usize, 2048] {

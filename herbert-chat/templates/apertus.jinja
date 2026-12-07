@@ -137,16 +137,31 @@
     {%- endfor %}
 {%- endmacro -%}
 
-{#- Apertus v1.1 (1.5B), adapted for OpenAI-format messages by herbert-chat. The structure is the 1.5B's own
-    chat_template.jinja: a system block, a developer block (`Deliberation`, `Tool Capabilities`), the user turns, and
-    one assistant turn whose blocks are its text, its calls `<SPECIAL_71>[{"NAME": ARGS}]<SPECIAL_72>` and their
-    outputs `[OUT, …]`, which the assistant continues after. The 1.5B's template takes the tools already formatted
-    (`formatted_tools`): they are rendered here as Apertus-8B-Instruct-2509's template renders them (TypeScript
-    types). A `tool` message is an output block of the open assistant turn. -#}
+{#- Apertus v1.1 (0.5B, 1.5B, 4B: one chat_template.jinja), adapted for OpenAI-format messages by herbert-chat. The
+    checkpoint's template reads swiss-ai's own format (a `developer` message `{has_thinking, formatted_tools}`, an
+    assistant message of `blocks`: thoughts, response, tool_calls, tool_outputs); this one writes the same bytes
+    from OpenAI messages, as swiss-ai's linearisation (posttraining-data, `07-dataset-aggregation/linearise-dataset.py`)
+    maps them:
+    - the developer block always: `Deliberation` from `enable_thinking`, the tools rendered as TypeScript types by
+      the linearisation's `TOOLS_TEMPLATE` (the two macros above);
+    - every assistant and tool message up to the next user message is one assistant turn: `reasoning_content` a
+      thoughts block (`<SPECIAL_69>`, closed by `<SPECIAL_70>` before a later response), the content a response
+      block, the calls `<SPECIAL_71>[{"NAME": ARGS}, ...]<SPECIAL_72>`, the consecutive tool messages one outputs
+      block `[OUT, ...]` followed by a space when another block of the turn comes after it;
+    - the turn is closed by `<SPECIAL_68>`, except when the conversation ends on calls or their outputs: it is then
+      left open for the model to continue it (no `<SPECIAL_68>`, no generation prompt), as Apertus-8B-2509's
+      template does.
+    The conformance bench (`conformance/`, family `apertus`) checks it byte for byte against the checkpoint's
+    template on the linearised conversation. -#}
+{%- macro text_of(content) -%}
+    {%- if content is string -%}{{- content -}}
+    {%- elif content -%}{%- for part in content -%}{%- if part.type == 'text' -%}{{- part.text -}}{%- endif -%}{%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
 {{- bos_token -}}
-{%- set ns = namespace(in_assistant=false, in_tool=false, last_tool=false) -%}
+{%- set ns = namespace(in_assistant=false, outputs_open=false, in_inner=false, blocks=0, open=false) -%}
 {%- if messages and messages[0].role == 'system' -%}
-    {{- '<SPECIAL_61>' + messages[0].content + '<SPECIAL_62>' -}}
+    {{- '<SPECIAL_61>' + text_of(messages[0].content) + '<SPECIAL_62>' -}}
     {%- set loop_messages = messages[1:] -%}
 {%- else -%}
     {{- '<SPECIAL_61><SPECIAL_62>' -}}
@@ -161,15 +176,35 @@
 {{- '<SPECIAL_64>' -}}
 {%- for message in loop_messages -%}
     {%- if message.role == 'user' -%}
-        {%- if ns.in_tool -%}{{- ']' -}}{%- set ns.in_tool = false -%}{%- endif -%}
+        {%- if ns.outputs_open -%}{{- ']' -}}{%- set ns.outputs_open = false -%}{%- endif -%}
         {%- if ns.in_assistant -%}{{- '<SPECIAL_68>' -}}{%- set ns.in_assistant = false -%}{%- endif -%}
-        {{- '<SPECIAL_65>' + message.content + '<SPECIAL_66>' -}}
-        {%- set ns.last_tool = false -%}
+        {{- '<SPECIAL_65>' + text_of(message.content) + '<SPECIAL_66>' -}}
+        {%- set ns.open = false -%}
     {%- elif message.role == 'assistant' -%}
-        {%- if ns.in_tool -%}{{- ']' -}}{%- set ns.in_tool = false -%}{%- endif -%}
-        {%- if not ns.in_assistant -%}{{- '<SPECIAL_67>' -}}{%- set ns.in_assistant = true -%}{%- endif -%}
-        {%- if message.content is string -%}{{- message.content -}}{%- endif -%}
+        {%- if not ns.in_assistant -%}
+            {{- '<SPECIAL_67>' -}}
+            {%- set ns.in_assistant = true -%}{%- set ns.in_inner = false -%}{%- set ns.blocks = 0 -%}
+        {%- endif -%}
+        {%- set reasoning = message.reasoning_content if message.reasoning_content is string else '' -%}
+        {%- set content = text_of(message.content) -%}
+        {%- if reasoning -%}
+            {%- if ns.outputs_open -%}{{- '] ' -}}{%- set ns.outputs_open = false -%}{%- endif -%}
+            {%- if not ns.in_inner -%}{{- '<SPECIAL_69>' -}}{%- set ns.in_inner = true -%}{%- endif -%}
+            {{- reasoning -}}
+            {%- set ns.blocks = ns.blocks + 1 -%}
+        {%- endif -%}
+        {%- if content or not message.tool_calls -%}
+            {%- if ns.outputs_open -%}{{- '] ' -}}{%- set ns.outputs_open = false -%}{%- endif -%}
+            {%- if ns.blocks > 0 and ns.in_inner -%}{{- '<SPECIAL_70>' -}}{%- set ns.in_inner = false -%}{%- endif -%}
+            {{- content -}}
+            {%- set ns.blocks = ns.blocks + 1 -%}
+            {%- set ns.open = false -%}
+        {%- endif -%}
         {%- if message.tool_calls -%}
+            {%- if ns.outputs_open -%}{{- '] ' -}}{%- set ns.outputs_open = false -%}{%- endif -%}
+            {%- if ns.in_inner and ns.blocks > 0 and message.tool_calls | length == 1 and (message.tool_calls[0].function.name if message.tool_calls[0].function is defined else message.tool_calls[0].name) == 'display_answers' -%}
+                {{- '<SPECIAL_70>' -}}{%- set ns.in_inner = false -%}
+            {%- endif -%}
             {{- '<SPECIAL_71>[' -}}
             {%- for tool_call in message.tool_calls -%}
                 {%- set f = tool_call.function if tool_call.function is defined else tool_call -%}
@@ -177,15 +212,24 @@
                 {%- if not loop.last -%}{{- ', ' -}}{%- endif -%}
             {%- endfor -%}
             {{- ']<SPECIAL_72>' -}}
-        {%- elif not loop.last -%}
-            {{- '<SPECIAL_68>' -}}{%- set ns.in_assistant = false -%}
+            {%- set ns.blocks = ns.blocks + 1 -%}
+            {%- set ns.open = true -%}
         {%- endif -%}
-        {%- set ns.last_tool = false -%}
     {%- elif message.role == 'tool' -%}
-        {%- if not ns.in_tool -%}{{- '[' -}}{%- set ns.in_tool = true -%}{%- else -%}{{- ', ' -}}{%- endif -%}
-        {{- message.content -}}
-        {%- set ns.last_tool = true -%}
+        {%- if not ns.in_assistant -%}{{- raise_exception('Apertus: a tool message outside an assistant turn') -}}{%- endif -%}
+        {%- if not ns.outputs_open -%}
+            {{- '[' -}}{%- set ns.outputs_open = true -%}{%- set ns.blocks = ns.blocks + 1 -%}
+        {%- else -%}
+            {{- ', ' -}}
+        {%- endif -%}
+        {{- text_of(message.content) -}}
+        {%- set ns.open = true -%}
+    {%- else -%}
+        {{- raise_exception('Apertus: invalid message role ' + message.role) -}}
     {%- endif -%}
 {%- endfor -%}
-{%- if ns.in_tool -%}{{- ']' -}}{%- endif -%}
-{%- if add_generation_prompt and not ns.in_assistant -%}{{- '<SPECIAL_67>' -}}{%- endif -%}
+{%- if ns.outputs_open -%}{{- ']' -}}{%- endif -%}
+{%- if not ns.open -%}
+    {%- if ns.in_assistant -%}{{- '<SPECIAL_68>' -}}{%- endif -%}
+    {%- if add_generation_prompt -%}{{- '<SPECIAL_67>' -}}{%- endif -%}
+{%- endif -%}

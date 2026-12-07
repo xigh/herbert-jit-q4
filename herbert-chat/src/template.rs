@@ -397,6 +397,13 @@ impl Template {
         })
     }
 
+    /// The same template with `bos` as its `bos_token` (Apertus's, read from `tokenizer_config.json` by
+    /// [`Template::load`]).
+    pub fn with_bos(mut self, bos: &str) -> Template {
+        self.bos = bos.to_string();
+        self
+    }
+
     /// The prompt of `messages` (OpenAI format) with `tools`.
     pub fn render(
         &self,

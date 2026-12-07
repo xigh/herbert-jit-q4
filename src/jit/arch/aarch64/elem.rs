@@ -417,17 +417,131 @@ pub fn emit(spec: &ElemSpec) -> Result<Vec<u8>> {
                 spec.op.name()
             )))
         }
-        // Apertus's and Nemotron's kernels are emitted for x86-64 only.
-        ElemOp::Xielu | ElemOp::Relu2 | ElemOp::LayerNorm1P => {
-            return Err(crate::core::error::HerbertError::Backend(format!(
-                "aarch64: elem {} is not emitted",
-                spec.op.name()
-            )));
+        // ── Apertus's xIELU and Nemotron's squared ReLU, ungated ────────
+        // x0 = x, x1 = p (xIELU: `[αp, αn, β, ε]` f32; unread by the squared ReLU), x2 = y.
+        // The x86 kernel's chain, operation for operation (`emit_elem.rs`): `pos = (αp·x + β)·x`,
+        // `neg = (expm1(min(x, ε)) − x)·αn + β·x`, `y = x > 0 ? pos : neg`; `expm1(m)` by its
+        // series to m⁷ where |m| < ¼, `exp(m) − 1` elsewhere, `exp` by `2^k·e^r`, `r = m − k·ln 2`
+        // in two parts and `e^r` by its Taylor series to r⁷.
+        ElemOp::Xielu | ElemOp::Relu2 => {
+            let xielu = spec.op == ElemOp::Xielu;
+            // v8..v11 are used: d8..d15 are the caller's, saved here.
+            let frame = Frame::enter(&mut a, false, &[], true, 0);
+            // Constants: v16..v19 = αp, αn, β, ε; v20..v25 = 1/2 … 1/5040; v26 = ¼; v27, v28 = ln 2
+            // in two parts; v29 = 1.0 (also the exponent bias); v30 = −87.34; v31 = log2 e.
+            const SERIES: [f32; 6] = [
+                0.5,
+                1.0 / 6.0,
+                1.0 / 24.0,
+                1.0 / 120.0,
+                1.0 / 720.0,
+                1.0 / 5040.0,
+            ];
+            let (ap, an, be, ep) = (16u8, 17u8, 18u8, 19u8);
+            let ser = |i: usize| 20 + i as u8;
+            let (quarter, ln2hi, ln2lo, one, neg87, log2e) = (26u8, 27u8, 28u8, 29u8, 30u8, 31u8);
+            if xielu {
+                a.ldr(q(0), mem(X1, 0));
+                for (lane, r) in [ap, an, be, ep].into_iter().enumerate() {
+                    a.dup(v(r).s4(), v(0).s(lane as u8));
+                }
+                for (i, c) in SERIES.iter().enumerate() {
+                    splat(&mut a, ser(i), c.to_bits(), X9);
+                }
+                splat(&mut a, quarter, 0.25f32.to_bits(), X9);
+                splat(&mut a, ln2hi, 0.693_359_4f32.to_bits(), X9);
+                splat(&mut a, ln2lo, (-2.121_944_4e-4f32).to_bits(), X9);
+                splat(&mut a, one, 1.0f32.to_bits(), X9);
+                splat(&mut a, neg87, EXP_NEG87.to_bits(), X9);
+                splat(&mut a, log2e, EXP_LOG2E.to_bits(), X9);
+            } else {
+                a.movi(v(16).d2(), 0);
+            }
+            let f = |r: u8| v(r).s4();
+            // `acc·m + c` for the coefficients `c` in order, from `start`, alternating between two
+            // registers (a fused `fmla` into a copy of the constant, the x86 `vfmadd213ps`): the
+            // register holding the result.
+            let horner = |a: &mut Asm, start: u8, coeffs: &[u8], m: u8, regs: [u8; 2]| -> u8 {
+                a.mov_v(v(regs[0]).b16(), v(start).b16());
+                let mut cur = 0;
+                for &c in coeffs {
+                    let next = 1 - cur;
+                    a.mov_v(v(regs[next]).b16(), v(c).b16());
+                    a.fmla(f(regs[next]), f(regs[cur]), f(m));
+                    cur = next;
+                }
+                regs[cur]
+            };
+            blocks32(&mut a, nb, X10, |a| {
+                for _ in 0..4 {
+                    a.ldr(q(0), post(X0, 16));
+                    for (half, out) in [(false, 9u8), (true, 10u8)] {
+                        let g = 1u8;
+                        widen(a, g, 0, half);
+                        if !xielu {
+                            a.fmax(f(out), f(g), f(16));
+                            a.fmul(f(out), f(out), f(out));
+                            continue;
+                        }
+                        // v2 = pos = (αp·x + β)·x
+                        a.mov_v(v(2).b16(), v(be).b16());
+                        a.fmla(f(2), f(g), f(ap));
+                        a.fmul(f(2), f(2), f(g));
+                        // v3 = m = min(x, ε)
+                        a.fmin(f(3), f(g), f(ep));
+                        // v4 = expm1(m) by its series: m + m·(m·P(m)).
+                        let p = horner(a, ser(5), &[ser(4), ser(3), ser(2), ser(1), ser(0)], 3, [4, 5]);
+                        a.fmul(f(p), f(p), f(3));
+                        let other = if p == 4 { 5 } else { 4 };
+                        a.mov_v(v(other).b16(), v(3).b16());
+                        a.fmla(f(other), f(p), f(3));
+                        if other != 4 {
+                            a.mov_v(v(4).b16(), v(other).b16());
+                        }
+                        // v5 = |m| < ¼
+                        a.fabs(f(5), f(3));
+                        a.fcmgt(f(5), f(quarter), f(5));
+                        // exp(m): k = round(m·log2 e) in v6, r = m − k·ln 2 in v7.
+                        a.fmax(f(3), f(3), f(neg87));
+                        a.fmul(f(6), f(3), f(log2e));
+                        a.frintn(f(6), f(6));
+                        a.mov_v(v(7).b16(), v(3).b16());
+                        a.fmls(f(7), f(6), f(ln2hi));
+                        a.fmls(f(7), f(6), f(ln2lo));
+                        let e = horner(
+                            a,
+                            ser(5),
+                            &[ser(4), ser(3), ser(2), ser(1), ser(0), one, one],
+                            7,
+                            [3, 8],
+                        );
+                        a.fcvtzs(f(6), f(6));
+                        a.shl(f(6), f(6), 23);
+                        a.add_v(f(6), f(6), f(one));
+                        a.fmul(f(e), f(e), f(6));
+                        a.fsub(f(e), f(e), f(one));
+                        // The series where |m| < ¼, then neg = (· − x)·αn + β·x in v5.
+                        a.bsl(v(5).b16(), v(4).b16(), v(e).b16());
+                        a.fsub(f(5), f(5), f(g));
+                        a.fmul(f(5), f(5), f(an));
+                        a.fmla(f(5), f(g), f(be));
+                        // x > 0 (false for a NaN): the positive branch.
+                        a.fcmgt_zero(f(out), f(g));
+                        a.bsl(v(out).b16(), v(2).b16(), v(5).b16());
+                    }
+                    narrow(a, 11, 9, 10);
+                    a.str(q(11), post(X2, 16));
+                }
+            });
+            frame.leave(&mut a);
         }
-        // ── y = (x − μ) · rsqrt(σ² + ε) · g + b ─────────────────────────
+        // ── y = (x − μ) · rsqrt(σ² + ε) · g + b, `(1 + g)` for LayerNorm1P ──
         // x0 = x, x1 = w (`g` then `b`), x2 = y, s0 = eps. Three passes over the
-        // row: Σx, Σ(x − μ)², the output; μ in v30, 1/σ in v29, eps in s31.
-        ElemOp::LayerNorm => {
+        // row: Σx, Σ(x − μ)², the output; μ in v30, 1/σ in v29, eps in s31, 1.0
+        // in v28 for LayerNorm1P (added to `g` in f32 after the widening, as the
+        // x86 kernel does).
+        ElemOp::LayerNorm | ElemOp::LayerNorm1P => {
+            let plus_one = spec.op == ElemOp::LayerNorm1P;
             // v8..v15 hold `b` and the widened values: their low halves (d8..d15) are the caller's,
             // saved here.
             let frame = Frame::enter(&mut a, false, &[], true, 0);
@@ -472,6 +586,9 @@ pub fn emit(spec: &ElemSpec) -> Result<Vec<u8>> {
             a.fmov_imm(s(1), 1.0);
             a.fdiv(s(0), s(1), s(0));
             a.dup(v(29).s4(), v(0).s(0));
+            if plus_one {
+                a.fmov_imm(v(28).s4(), 1.0);
+            }
             // Pass 3: y = (x − μ) · inv · g + b; `b` from x3 (the offset through x9 past an `add`'s
             // 12-bit immediate, for rows of 2 048 values and more).
             if spec.dim * 2 < 4096 {
@@ -496,6 +613,9 @@ pub fn emit(spec: &ElemSpec) -> Result<Vec<u8>> {
                     for (half, x, g, b) in [(false, 2u8, 12u8, 14u8), (true, 3, 13, 15)] {
                         widen(a, x, xb, half);
                         widen(a, g, gb, half);
+                        if plus_one {
+                            a.fadd(v(g).s4(), v(g).s4(), v(28).s4());
+                        }
                         widen(a, b, bb, half);
                         a.fsub(v(x).s4(), v(x).s4(), v(30).s4());
                         a.fmul(v(x).s4(), v(x).s4(), v(29).s4());

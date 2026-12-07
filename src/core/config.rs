@@ -299,6 +299,10 @@ pub struct Config {
     /// No position in the attention (`position_embedding_type` `nope`, Granite 4 H): the RoPE
     /// tables are the identity.
     pub nope: bool,
+    /// The linear RoPE's factor (`rope_type` `linear`, Apertus v1.1 0.5B): every inverse frequency
+    /// divided by it, as transformers' `_compute_linear_scaling_rope_parameters` does; 1 for the
+    /// plain RoPE.
+    pub rope_linear_factor: f32,
     /// Per layer, no position in that layer's attention (SmolLM3, `no_rope_layers` 0); empty when
     /// every layer has it.
     pub no_rope: Vec<bool>,
@@ -579,6 +583,7 @@ impl Config {
             yarn: None,
             mamba: false,
             nope: false,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
@@ -714,6 +719,7 @@ impl Config {
             yarn: None,
             mamba: false,
             nope: false,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
@@ -809,12 +815,18 @@ impl Config {
             )));
         }
         // A scaled RoPE (Llama 3's, YaRN…) is not read on this path: refused rather than computed
-        // as the plain one.
+        // as the plain one. The linear one is read (`inv_freq / factor`, transformers'
+        // `_compute_linear_scaling_rope_parameters`). Apertus v1.1 0.5B declares it, with a factor
+        // of 1, in `rope_scaling` beside a `default` in `rope_parameters`: transformers takes
+        // `rope_scaling` when there is one (`convert_rope_params_to_dict`: `rope_scaling or
+        // rope_parameters`), and so does this reader.
         let rope = root.get("rope_parameters");
-        for r in [root.get("rope_scaling"), rope] {
+        let scaling = root.get("rope_scaling").filter(|v| !v.is_null());
+        for r in [scaling, rope] {
             if let Some(t) = r.and_then(|r| r.get("rope_type")).and_then(Value::as_str) {
                 // Qwen3-VL's multimodal RoPE (`mrope` with its `mrope_section`) is read below.
                 if t != "default"
+                    && t != "linear"
                     && !(t == "mrope" && r.is_some_and(|r| r.get("mrope_section").is_some()))
                 {
                     return Err(HerbertError::Config(format!(
@@ -823,6 +835,24 @@ impl Config {
                 }
             }
         }
+        let effective = scaling.or(rope);
+        let rope_linear_factor = if effective
+            .and_then(|r| r.get("rope_type"))
+            .and_then(Value::as_str)
+            == Some("linear")
+        {
+            effective
+                .and_then(|r| r.get("factor"))
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .ok_or_else(|| {
+                    HerbertError::Config(format!(
+                        "config.json: {model_type} with rope_type \"linear\" and no positive factor"
+                    ))
+                })? as f32
+        } else {
+            1.0
+        };
         // The activation of the MLP: SwiGLU everywhere, Apertus's xIELU and Nemotron's squared ReLU
         // (both ungated).
         let hidden_act = root
@@ -998,6 +1028,7 @@ impl Config {
             yarn: None,
             mamba: false,
             nope: false,
+            rope_linear_factor,
             no_rope,
             lfm3: None,
             qwen_vl,
@@ -1113,6 +1144,7 @@ impl Config {
             yarn: None,
             mamba: false,
             nope: false,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
@@ -1241,6 +1273,7 @@ impl Config {
             yarn,
             mamba: false,
             nope: false,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
@@ -1390,6 +1423,7 @@ impl Config {
             yarn: None,
             mamba: has_mamba,
             nope,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
@@ -1603,6 +1637,7 @@ impl Config {
             yarn: None,
             mamba: false,
             nope: false,
+            rope_linear_factor: 1.0,
             no_rope: Vec::new(),
             lfm3,
             qwen_vl: None,

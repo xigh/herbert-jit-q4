@@ -158,6 +158,12 @@ pub fn compute_rope_cache(config: &Config) -> (Vec<f32>, Vec<f32>) {
             .map(|i| 1.0 / config.rope_theta.powf((2 * i) as f32 / rotary_ndims as f32))
             .collect(),
     };
+    // The linear RoPE (Apertus v1.1 0.5B): `inv_freq / factor` in f32, as transformers divides.
+    let inv_freq: Vec<f32> = if config.rope_linear_factor != 1.0 {
+        inv_freq.iter().map(|f| f / config.rope_linear_factor).collect()
+    } else {
+        inv_freq
+    };
     let scale = config.yarn.map_or(1.0, |y| y.attention_factor as f32);
     let mut cos = vec![0.0f32; positions * half_dim];
     let mut sin = vec![0.0f32; positions * half_dim];
@@ -185,7 +191,7 @@ pub fn compute_rope_cache(config: &Config) -> (Vec<f32>, Vec<f32>) {
 pub fn rope_inv_freq(config: &Config) -> Vec<f32> {
     let n = config.rotary_ndims;
     (0..n / 2)
-        .map(|i| 1.0 / config.rope_theta.powf((2 * i) as f32 / n as f32))
+        .map(|i| 1.0 / config.rope_theta.powf((2 * i) as f32 / n as f32) / config.rope_linear_factor)
         .collect()
 }
 
@@ -1682,6 +1688,46 @@ mod qwen_vl_tests {
         "rope_scaling": {"mrope_interleaved": true, "mrope_section": [24, 20, 20], "rope_type": "default"},
         "rope_theta": 5000000, "vocab_size": 151936},
         "vision_config": {"deepstack_visual_indexes": [8, 16, 24]}}"#;
+
+    /// Apertus-v1.1-0.5B-Instruct's `config.json` (revision a140fd61fb57), whole.
+    const APERTUS_05B: &str = r#"{"architectures": ["ApertusForCausalLM"], "attention_bias": false,
+        "attention_dropout": 0.0, "bos_token_id": 1, "dtype": "bfloat16", "eos_token_id": 68, "hidden_act": "xielu",
+        "hidden_dropout": 0.0, "hidden_size": 1024, "initializer_range": 0.02, "intermediate_size": 6144,
+        "max_position_embeddings": 4096, "mlp_bias": false, "model_type": "apertus", "num_attention_heads": 16,
+        "num_hidden_layers": 20, "num_key_value_heads": 4, "pad_token_id": 10, "post_norm": false, "qk_norm": true,
+        "rms_norm_eps": 1e-05, "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+        "rope_scaling": {"rope_type": "linear", "factor": 1.0}, "rope_theta": 500000.0,
+        "tie_word_embeddings": true, "transformers_version": "4.57.6", "use_cache": false, "vocab_size": 131072}"#;
+
+    /// The linear RoPE: Apertus 0.5B's factor of 1 gives the plain tables bit for bit; a factor of 4
+    /// divides every inverse frequency (the angle at position 4p is the plain one at p), and
+    /// `rope_scaling` wins over `rope_parameters` as in transformers.
+    #[test]
+    fn apertus_linear_rope() {
+        let c = Config::from_json(APERTUS_05B).unwrap();
+        assert!(c.rope_linear_factor == 1.0 && c.qk_norm && c.mlp_ungated() && c.tie_word_embeddings);
+        let mut plain = c.clone();
+        plain.rope_linear_factor = 1.0;
+        assert_eq!(compute_rope_cache(&c), compute_rope_cache(&plain));
+        let four = APERTUS_05B
+            .replace(r#""factor": 1.0"#, r#""factor": 4.0"#)
+            .replace(r#""rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},"#, "");
+        let c4 = Config::from_json(&four).unwrap();
+        assert_eq!(c4.rope_linear_factor, 4.0);
+        let half = c.rotary_ndims / 2;
+        let (cos4, sin4) = compute_rope_cache(&c4);
+        let (cos1, sin1) = compute_rope_cache(&c);
+        for i in [0, 1, half / 2, half - 1] {
+            let (a, b) = (cos4[40 * half + i], cos1[10 * half + i]);
+            assert!((a - b).abs() < 1e-5, "cos {i}: {a} vs {b}");
+            let (a, b) = (sin4[40 * half + i], sin1[10 * half + i]);
+            assert!((a - b).abs() < 1e-5, "sin {i}: {a} vs {b}");
+        }
+        let both = APERTUS_05B.replace(r#""factor": 1.0"#, r#""factor": 4.0"#);
+        assert_eq!(Config::from_json(&both).unwrap().rope_linear_factor, 4.0);
+        let none = APERTUS_05B.replace(r#""factor": 1.0"#, r#""factor": 0.0"#);
+        assert!(Config::from_json(&none).is_err());
+    }
 
     #[test]
     fn qwen3_vl_config() {

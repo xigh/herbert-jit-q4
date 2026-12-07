@@ -42,7 +42,9 @@ pub enum Family {
     /// `[{"NAME": ARGS}]` between `<SPECIAL_71>` and `<SPECIAL_72>`, its outputs written by the
     /// client in the same assistant turn (the turn ends at `<SPECIAL_72>` too). The template
     /// is herbert-chat's (`templates/apertus.jinja`): the checkpoint's reads neither `tools`
-    /// nor a `tool` message.
+    /// nor a `tool` message but swiss-ai's own format (`developer_content.formatted_tools`,
+    /// assistant blocks); ours writes the same bytes from OpenAI messages (conformance bench,
+    /// family `apertus`).
     Apertus,
     /// The ChatML models without a family of their own (`llama`: MiniCPM5, baguettotron;
     /// `nemotron`: Luciole): `<|im_start|>…<|im_end|>`, `<think>…</think>` when the tokenizer
