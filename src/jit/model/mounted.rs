@@ -26,6 +26,12 @@ pub(super) struct ModelExecution {
     /// Gemma 4: the regime of a recording's soft tokens ([`Runner::mount_audio`]) and the rows of
     /// its table.
     audio: Option<(Mounted, usize)>,
+    /// Qwen4's MTP (`--tune mtp.draft=N`, `model/mtp.rs`): its layer at the prefill's width (the
+    /// prompt's rows) and at the verification's (the accepted rows, the chained drafts), and
+    /// the model at the verification's width with the head on every row.
+    pub(super) mtp_wide: Option<Mounted>,
+    pub(super) mtp_narrow: Option<Mounted>,
+    pub(super) verify: Option<Mounted>,
 }
 
 // SAFETY: captures address heap buffers owned by Runner and borrowed weights.
@@ -49,6 +55,15 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
         slice(p.table, &mut visit);
         slice(p.model_proj, &mut visit);
         slice(p.proj_norm, &mut visit);
+    }
+    let hyper = |h: &crate::jit::HyperWeights<'_>, visit: &mut dyn FnMut(usize)| {
+        for v in [h.norm, h.down, h.inject, h.up] {
+            visit(v.as_ptr() as usize);
+            visit(v.len());
+        }
+    };
+    if let Some(h) = &w.hc_mixer {
+        hyper(h, &mut visit);
     }
     visit(w.layers.len());
     for l in w.layers {
@@ -78,7 +93,23 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
             gemma,
             qwen_moe,
             lfm3,
+            qwen4,
         } = l;
+        if let Some(q) = qwen4 {
+            hyper(&q.attn, &mut visit);
+            hyper(&q.mlp, &mut visit);
+            if let Some(p) = &q.ple {
+                for v in [p.key, p.value, p.norm_key, p.norm_query, p.norm_conv] {
+                    slice(v, &mut visit);
+                }
+                slice(p.conv, &mut visit);
+            }
+            if let Some(x) = &q.indexer {
+                for v in [x.qk, x.q_norm, x.k_norm] {
+                    slice(v, &mut visit);
+                }
+            }
+        }
         for v in [
             input_norm,
             post_attn_norm,
@@ -269,14 +300,51 @@ impl Runner {
             .min(self.sched.max_batch())
             .min(self.kv_reserve_tokens);
         let instruments = (trace_sync, pmu.is_some(), shared_barrier, fuse_serial);
-        let prefill = self.lower_regime(w, self.executor(true), batch, instruments, None)?;
+        let prefill = self.lower_regime(w, self.executor(true), batch, instruments, None, None)?;
         let decode_instruments = if trace_prefill_only {
             (false, false, shared_barrier, fuse_serial)
         } else {
             instruments
         };
-        let decode = self.lower_regime(w, self.executor(false), 1, decode_instruments, None)?;
+        let decode_instruments =
+            if std::env::var("HERBERT_MTP_PROFILE").is_ok_and(|v| v == "1") && w.mtp.is_some() {
+                (
+                    true,
+                    decode_instruments.1,
+                    decode_instruments.2,
+                    decode_instruments.3,
+                )
+            } else {
+                decode_instruments
+            };
+        // `HERBERT_DECODE_PROFILE=N`: the decode regime stamped, its trace sized for calls of up to
+        // N tokens (herbert-jit-ids folds the last decode call,
+        // `Engine::decode_profile_report`).
+        let decode_profile = crate::engine::prefill_profile::decode_requested();
+        let decode_instruments = if decode_profile > 0 {
+            (
+                true,
+                decode_instruments.1,
+                decode_instruments.2,
+                decode_instruments.3,
+            )
+        } else {
+            decode_instruments
+        };
+        let decode =
+            self.lower_regime(w, self.executor(false), 1, decode_instruments, None, None)?;
         let participants = global_pool().num_workers();
+        if decode_profile > 0 {
+            let cap = decode
+                .as_ref()
+                .map_or(Ok(0), |m| {
+                    m.program.sync_trace_capacity(decode_profile, participants)
+                })
+                .map_err(error)?;
+            self.execution_session
+                .reserve_sync_trace(cap)
+                .map_err(error)?;
+        }
         let trace_records = prefill
             .as_ref()
             .map(|m| m.program.sync_trace_capacity(trace_blocks, participants))
@@ -311,6 +379,66 @@ impl Runner {
         self.execution_session
             .configure_pmu(global_pool(), pmu, pmu_records)
             .map_err(error)?;
+        // Qwen4's MTP: its two regimes and the verification's.
+        let (mtp_wide, mtp_narrow, verify) = match (&w.mtp, self.mtp.as_ref().map(|m| m.width)) {
+            (Some(m), Some(v)) => {
+                let wide = self.lower_mtp_regime(w, m, self.executor(true), batch)?;
+                // The narrow regime and the verification only: their experts by slot
+                // (`Knobs::moe_slot_rows`).
+                let slots = |r: &mut Runner, on: bool| {
+                    if let Some(b) = r.sched.qwen4_buffers_mut() {
+                        b.slot_lowering = on;
+                    }
+                };
+                slots(self, true);
+                let narrow = self.lower_mtp_regime(w, m, self.executor(false), v);
+                slots(self, false);
+                let narrow = narrow?;
+                let head = self
+                    .mtp
+                    .as_mut()
+                    .map(|s| s.verify_head())
+                    .ok_or_else(|| error("mtp: no state"))?;
+                // `HERBERT_MTP_PROFILE=1`: the verification and the decode stamped (`[mtp-profile]`
+                // of herbert-jit-ids).
+                let stamped = std::env::var("HERBERT_MTP_PROFILE").is_ok_and(|v| v == "1");
+                slots(self, true);
+                let verify = self.lower_regime(
+                    w,
+                    self.executor(false),
+                    v,
+                    (stamped, false, shared_barrier, fuse_serial),
+                    None,
+                    Some(head),
+                );
+                slots(self, false);
+                let verify = verify?;
+                if stamped {
+                    let participants = global_pool().num_workers();
+                    let cap = verify
+                        .as_ref()
+                        .map_or(Ok(0), |m| m.program.sync_trace_capacity(1, participants))
+                        .map_err(error)?;
+                    let cap = cap.max(
+                        decode
+                            .as_ref()
+                            .map_or(Ok(0), |m| m.program.sync_trace_capacity(1, participants))
+                            .map_err(error)?,
+                    );
+                    self.execution_session
+                        .reserve_sync_trace(cap.max(trace_records))
+                        .map_err(error)?;
+                }
+                eprintln!(
+                    "[mtp] regimes mounted: MTP layer at {batch} and {v} rows, verification at {v} rows ({} + {} + {} bytes of code)",
+                    wide.as_ref().map_or(0, |m| m.program.code().len()),
+                    narrow.as_ref().map_or(0, |m| m.program.code().len()),
+                    verify.as_ref().map_or(0, |m| m.program.code().len())
+                );
+                (wide, narrow, verify)
+            }
+            _ => (None, None, None),
+        };
         self.execution = Some(ModelExecution {
             signature: words,
             prefill,
@@ -318,6 +446,9 @@ impl Runner {
             batch,
             image: None,
             audio: None,
+            mtp_wide,
+            mtp_narrow,
+            verify,
         });
         Ok(())
     }
@@ -389,6 +520,7 @@ impl Runner {
             rows,
             (false, false, false, false),
             Some((table, whole)),
+            None,
         )?;
         self.execution.as_mut().expect("mounted").image =
             mounted.map(|m| (m, whole, table.len() / self.shape.hidden));
@@ -444,6 +576,7 @@ impl Runner {
             rows,
             (false, false, false, false),
             Some((table, false)),
+            None,
         )?;
         self.execution.as_mut().expect("mounted").audio =
             mounted.map(|m| (m, table.len() / hidden));
@@ -501,6 +634,7 @@ impl Runner {
             rows,
             (false, false, false, false),
             Some((table, false)),
+            None,
         )?;
         self.execution.as_mut().expect("mounted").audio =
             mounted.map(|m| (m, table.len() / hidden));
@@ -695,11 +829,17 @@ impl Runner {
         width: usize,
         (trace_sync, pmu, shared_barrier, fuse_serial): (bool, bool, bool, bool),
         media: Option<(&[u16], bool)>,
+        rows_head: Option<(*mut u16, usize, *mut u32)>,
     ) -> Result<Option<Mounted>> {
         // `media`: the table of an image's or a recording's soft tokens, and whether its rows see
         // the whole block on the sliding layers (an image's).
         let image = media.map(|m| m.0);
         let whole = media.is_some_and(|m| m.1);
+        if media.is_some() && self.shape.qwen4.is_some() {
+            return Err(error(
+                "qwen4_moe: no media regime (its vision tower is not served)",
+            ));
+        }
         let workers = global_pool().num_workers();
         let mut builder = Builder::new(width).map_err(error)?;
         self.sched
@@ -738,6 +878,8 @@ impl Runner {
             w.layers.len()
         };
         let mut delta_layer = 0usize;
+        // Qwen4: the attention layers in order (their QSA tails).
+        let mut attention_layer = 0usize;
         for (layer, l) in w.layers.iter().enumerate().take(image_end) {
             match &l.mixer {
                 // LFM2's short conv: `hidden` channels of conv state, no recurrent state.
@@ -891,7 +1033,29 @@ impl Runner {
                         cos: cos.as_ptr(),
                         sin: sin.as_ptr(),
                         write: source == layer,
+                        // Qwen4: the compressed keys after the values (`Runner::qsa_words`), the
+                        // tail of this layer.
+                        qsa_keys: if self.qsa_words > 0 {
+                            unsafe {
+                                pointer
+                                    .add(start + 2 * self.shape.n_kv_heads * stride)
+                                    .cast::<f32>()
+                            }
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        qsa_tail: match self.shape.qwen4 {
+                            Some(q) if self.qsa_words > 0 => unsafe {
+                                self.qsa_tail
+                                    .as_mut_ptr()
+                                    .add(attention_layer * q.qsa.compress * q.qsa.dim)
+                            },
+                            _ => std::ptr::null_mut(),
+                        },
+                        cos_f32: self.qsa_rope.0.as_ptr(),
+                        sin_f32: self.qsa_rope.1.as_ptr(),
                     };
+                    attention_layer += 1;
                     if l.gemma.is_some() {
                         self.sched
                             .lower_gemma_layer(&mut builder, l, mount, layer, workers, whole)
@@ -912,7 +1076,24 @@ impl Runner {
                     .map_err(error)?;
             }
         }
-        if image.is_none() {
+        if let Some((logits, padded, argmax)) = rows_head {
+            let mixer = w
+                .hc_mixer
+                .as_ref()
+                .ok_or_else(|| error("the head on every row: Qwen4 only"))?;
+            self.sched
+                .lower_output_rows(
+                    &mut builder,
+                    w.lm_head,
+                    logits,
+                    padded,
+                    self.vocab,
+                    argmax,
+                    workers,
+                    mixer,
+                )
+                .map_err(error)?;
+        } else if image.is_none() {
             self.sched
                 .lower_output(
                     &mut builder,
@@ -922,9 +1103,14 @@ impl Runner {
                     self.vocab,
                     &raw mut *self.generated_argmax,
                     workers,
+                    w.hc_mixer.as_ref(),
                 )
                 .map_err(error)?;
         }
+        // Qwen4: no injection left pending (`Knobs::qwen4_fuse`).
+        self.sched
+            .qwen4_flush(&mut builder, workers)
+            .map_err(error)?;
         let spin = (mode == Executor::SpmdHybrid).then_some(self.execution_options.hybrid_spin);
         let trace_this = trace_sync && matches!(mode, Executor::SpmdSpin | Executor::SpmdHybrid);
         let pmu_this = pmu && matches!(mode, Executor::SpmdSpin | Executor::SpmdHybrid);
@@ -995,6 +1181,8 @@ impl Runner {
         let logits: *const u16 = self.logits.as_ptr();
         let true_vocab = self.vocab;
         let argmax: *const u32 = &*self.generated_argmax;
+        let qwen4_inputs = self.qwen4_inputs();
+        let emitted = self.ngram_emitted();
         let execution = self
             .execution
             .as_mut()
@@ -1021,6 +1209,15 @@ impl Runner {
             (*frame).position = self.pos;
             (*frame).processed = 0;
         }
+        // Qwen4: the n-gram rows of the token a block feeds, written before it runs.
+        // `Knobs::ple_jit`: the emitted gather reads them itself (no table here).
+        let ple_inputs = qwen4_inputs;
+        let ngram: &mut [crate::jit::qwen4::Ngram] = if emitted {
+            &mut []
+        } else {
+            &mut self.qwen4_ngram
+        };
+        qwen4_feed(ngram, &ple_inputs, first_token, 0);
         let stop = std::cell::Cell::new(false);
         let mut on_block = |event: ExecutionProgress| -> std::result::Result<(), crate::jit::execution::ExecutionError> {
             if event.layer.is_some() {
@@ -1040,6 +1237,7 @@ impl Runner {
                         *tokens.add(event.block + 1) = token;
                         (*frame).total_tokens = event.block + 2;
                     }
+                    qwen4_feed(ngram, &ple_inputs, token, 0);
                     Ok(())
                 }
                 Ok(Some(_)) => Ok(()),
@@ -1151,6 +1349,10 @@ impl Runner {
             mounted.program.fused_serial_barriers(),
         ))
     }
+    /// Qwen4's MTP: the verification regime's plan (its stamps' labels).
+    pub fn mtp_verify_plan(&self) -> Option<&crate::jit::execution::ExecutionPlan> {
+        Some(self.execution.as_ref()?.verify.as_ref()?.program.plan())
+    }
     /// Argmax produced by the last successful generated call, if still current.
     pub fn execution_argmax(&self) -> Option<u32> {
         self.argmax_valid.then_some(*self.generated_argmax)
@@ -1197,6 +1399,8 @@ impl Runner {
             .execution_options
             .participants(prefill, capacity)
             .map_err(error)?;
+        let ple_inputs = self.qwen4_inputs();
+        let emitted = self.ngram_emitted();
         let execution = self
             .execution
             .as_mut()
@@ -1236,9 +1440,40 @@ impl Runner {
         mounted.frame.position = self.pos;
         mounted.frame.processed = 0;
         mounted.frame.head = usize::from(head);
-        let with_progress = progress.is_some();
+        // Qwen4: the n-gram rows of each block's tokens (row `r` of the block into row `r` of each
+        // PLE input), the first block's before the launch, the next block's at the end of
+        // each block. `Knobs::ple_jit`: the emitted gather reads them itself.
+        let ngram: &mut [crate::jit::qwen4::Ngram] = if emitted {
+            &mut []
+        } else {
+            &mut self.qwen4_ngram
+        };
+        let feeds = !ngram.is_empty();
+        if feeds {
+            qwen4_feed_rows(ngram, &ple_inputs, &tokens[..batch.min(tokens.len())]);
+            if batch > 1 {
+                qwen4_will_need(
+                    ngram,
+                    &tokens[batch.min(tokens.len())..(2 * batch).min(tokens.len())],
+                );
+            }
+        }
+        let with_progress = progress.is_some() || feeds;
         let start = with_progress.then(std::time::Instant::now);
         let mut notify = |event: ExecutionProgress| {
+            if feeds && event.layer.is_none() {
+                let next = ((event.block + 1) * batch).min(tokens.len());
+                qwen4_feed_rows(
+                    ngram,
+                    &ple_inputs,
+                    &tokens[next..(next + batch).min(tokens.len())],
+                );
+                // The block after: its rows asked of the kernel while this one runs.
+                if batch > 1 {
+                    let after = (next + batch).min(tokens.len());
+                    qwen4_will_need(ngram, &tokens[after..(after + batch).min(tokens.len())]);
+                }
+            }
             if event.layer.is_none() {
                 if let Some(progress) = progress.as_deref_mut() {
                     progress(Progression {
@@ -1275,6 +1510,62 @@ impl Runner {
         result.map_err(error)?;
         self.argmax_valid = head;
         Ok(&self.logits[..self.vocab])
+    }
+}
+
+/// Qwen4: `token`'s n-gram rows into row `row` of each PLE layer's input, its history advanced
+/// (nothing without a PLE layer).
+fn qwen4_feed(
+    ngram: &mut [crate::jit::qwen4::Ngram],
+    inputs: &[(*mut u16, usize)],
+    token: u32,
+    row: usize,
+) {
+    for (n, &(ptr, len)) in ngram.iter_mut().zip(inputs) {
+        let width = n.width();
+        assert!(
+            (row + 1) * width <= len,
+            "qwen4_moe: a PLE input row beyond the rows reserved"
+        );
+        // SAFETY: the scheduler's PLE input of this layer, `len` bf16; no participant reads it
+        // before the next block begins (this runs before the launch or at a block's end,
+        // every other participant at the barrier).
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr.add(row * width), width) };
+        n.feed(token, out);
+    }
+}
+
+/// Qwen4: the n-gram rows of `tokens` into rows `0..` of each PLE layer's input (a block's), the
+/// histories advanced: one token alone as [`qwen4_feed`], more by
+/// [`crate::jit::qwen4::Ngram::feed_rows`] on several threads.
+pub(super) fn qwen4_feed_rows(
+    ngram: &mut [crate::jit::qwen4::Ngram],
+    inputs: &[(*mut u16, usize)],
+    tokens: &[u32],
+) {
+    match tokens {
+        [] => {}
+        [t] => qwen4_feed(ngram, inputs, *t, 0),
+        _ => {
+            let threads = std::thread::available_parallelism()
+                .map_or(8, |n| n.get())
+                .clamp(8, 32);
+            for (n, &(ptr, len)) in ngram.iter_mut().zip(inputs) {
+                // SAFETY: as `qwen4_feed`: the scheduler's PLE input of this layer, `len` bf16,
+                // unread until the next block begins.
+                let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                n.feed_rows(tokens, out, threads);
+            }
+        }
+    }
+}
+
+/// Qwen4: the rows of the block after the next asked ahead of the kernel (`Ngram::will_need`).
+fn qwen4_will_need(ngram: &[crate::jit::qwen4::Ngram], tokens: &[u32]) {
+    if !tokens.is_empty() {
+        for n in ngram {
+            n.will_need(tokens);
+        }
     }
 }
 

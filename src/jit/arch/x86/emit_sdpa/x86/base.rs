@@ -131,6 +131,27 @@ pub fn emit_sdpa(spec: &SdpaKernelSpec, pass: Option<Pass>) -> Result<Vec<u8>> {
     })
 }
 
+/// The `Chained` decode head of `spec` reading its K/V rows by index: `(q, k, v, scores, out, n)`,
+/// `xmm0` scale, `xmm1` sink, and in `rax` a list of `n` u32 positions (rows of `k` and `v`, which
+/// point at the head's first row). The bits of [`emit_sdpa`]'s head on those rows copied one after
+/// the other (Qwen4's sparse attention, `qsa.rs`).
+pub fn emit_sdpa_indexed(spec: &SdpaKernelSpec) -> Result<Vec<u8>> {
+    spec.check()
+        .map_err(|d| HerbertError::Backend(format!("backend_jit sdpa: {d}")))?;
+    if spec.form != SdpaForm::Chained {
+        return Err(HerbertError::Backend(format!(
+            "backend_jit sdpa: no indexed head in the {} form",
+            spec.form.name()
+        )));
+    }
+    assemble_with(spec, None, true).map_err(|e| {
+        HerbertError::Backend(format!(
+            "backend_jit: indexed sdpa head_dim={} : {e}",
+            spec.shape.head_dim
+        ))
+    })
+}
+
 /// Generates the prefill blob described by `spec`: a block of `spec.rows`
 /// requests against the same K/V, cf. `assemble_prefill`.
 pub fn emit_sdpa_prefill(spec: &SdpaPrefillSpec) -> Result<Vec<u8>> {

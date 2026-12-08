@@ -7,5 +7,8 @@ pub mod loader;
 pub mod model;
 pub mod weight;
 
-pub use model::{Attention, DecoderLayer, GatedDeltaNet, LayerBlock, Mlp, Model, QwenMoe};
+pub use model::{
+    Attention, DecoderLayer, GatedDeltaNet, Hyper, LayerBlock, Mlp, Model, Mtp, Qwen4Indexer,
+    Qwen4Layer, Qwen4Ple, QwenMoe,
+};
 pub use weight::PackedBf16R16Weight;

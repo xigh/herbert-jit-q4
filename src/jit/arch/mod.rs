@@ -237,6 +237,34 @@ pub(crate) trait KernelSet {
     fn bf16_tile_selector(gemm: &crate::jit::compile::CompiledGemm) -> Kernel;
     /// Several projections of one input in one node (`Knobs::fuse_projections`); AArch64.
     fn bf16_multi_tile_selector(parts: &[&crate::jit::compile::CompiledGemm]) -> Kernel;
+    /// `inner` with prefetching tasks after its `inner_tasks` (`(address, bytes, tasks)` ranges;
+    /// x86-64, `Knobs::qwen4_prefetch_mixer`).
+    fn with_prefetch(
+        inner: GeneratedKernel,
+        inner_tasks: usize,
+        ranges: &[(u64, usize, usize)],
+    ) -> Kernel {
+        let _ = (inner, inner_tasks, ranges);
+        Err(ExecutionError(
+            "this target has no prefetching tasks".into(),
+        ))
+    }
+    /// [`Self::bf16_multi_tile_selector`] with x86-64's options: `one_row` (the tiles' heights may
+    /// differ: a block of one row has one row tile in every part) and `prefetch_tasks` tasks
+    /// after the projections' that prefetch
+    /// [`crate::jit::execution::abi::Bf16MultiCall::prefetch`].
+    fn bf16_multi_tile_selector_with(
+        parts: &[&crate::jit::compile::CompiledGemm],
+        one_row: bool,
+        prefetch_tasks: usize,
+    ) -> Kernel {
+        if one_row || prefetch_tasks > 0 {
+            return Err(ExecutionError(
+                "this target has no one-row or prefetching fused projection node".into(),
+            ));
+        }
+        Self::bf16_multi_tile_selector(parts)
+    }
     /// `(call: *const PackCall, block)`: sixteen rows of `A` packed by pairs of
     /// `K` for the matrix engine ([`crate::jit::emit::packed_a_bytes`]). Only
     /// asked when [`Target::gemm_plan`] chose the matrix engine.
@@ -261,6 +289,14 @@ pub(crate) trait KernelSet {
         let _ = k;
         Err(ExecutionError("this target has no int8 GEMM".into()))
     }
+    /// `(call: *const PackCall, task)`, task = row · chunks + chunk: [`Self::int8_quantize`] by
+    /// chunks of a row's groups (x86-64, `Knobs::quant_chunk`).
+    fn int8_quantize_chunks(k: usize, chunks: usize) -> Kernel {
+        let _ = (k, chunks);
+        Err(ExecutionError(
+            "this target has no chunked int8 quantization".into(),
+        ))
+    }
     /// `(call: *const RouteCall)`: the router of a mixture-of-experts layer (AArch64 only).
     fn moe_route(experts: usize, top_k: usize) -> Kernel {
         let _ = (experts, top_k);
@@ -281,6 +317,17 @@ pub(crate) trait KernelSet {
         let _ = spec;
         Err(ExecutionError(
             "this target has no mixture-of-experts kernels for a block of rows".into(),
+        ))
+    }
+    /// One of the three nodes of the router of a block ([`crate::jit::execution::abi::RoutePart`],
+    /// x86-64).
+    fn moe_route_rows_part(
+        spec: crate::jit::execution::abi::RouteRowsSpec,
+        part: crate::jit::execution::abi::RoutePart,
+    ) -> Kernel {
+        let _ = (spec, part);
+        Err(ExecutionError(
+            "this target has no router of a block in parts".into(),
         ))
     }
     /// `(call: *const CombineRowsCall, row)`: the weighted sum of the experts of one row of a block
@@ -309,6 +356,13 @@ pub(crate) trait KernelSet {
         let _ = (dim, top_k);
         Err(ExecutionError(
             "this target has no kernels for the experts of qwen3_5_moe".into(),
+        ))
+    }
+    /// [`Self::moe_qwen_out`] by `chunks` tasks a row (`Knobs::moe_out_chunks`, x86-64).
+    fn moe_qwen_out_chunks(dim: usize, top_k: usize, chunks: usize) -> Kernel {
+        let _ = (dim, top_k, chunks);
+        Err(ExecutionError(
+            "this target has no chunked expert output".into(),
         ))
     }
     // Attention and KV.
@@ -383,5 +437,127 @@ pub(crate) trait KernelSet {
     fn head_gate(heads: usize, head_dim: usize) -> Kernel {
         let _ = (heads, head_dim);
         Err(ExecutionError("this target has no head gate (LFM3)".into()))
+    }
+    // Qwen4 (`qwen4_moe`, `schedule/qwen4.rs`): x86-64 only for now.
+    /// `(call: *const NormCall, row)`: the DeltaNet's gated norm with the gate `σ(z)`.
+    fn delta_normed_gate_sigmoid(dim: usize) -> Kernel {
+        let _ = dim;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(x: *const f32, w, hn)`, `xmm0` eps: one stream's RMS norm, `(1 + w)`, to bf16.
+    fn qwen4_hc_norm(h: usize) -> Kernel {
+        let _ = h;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(tables, dn: *const f32, u)`, `xmm0` 1/hc: `u = bf16(silu(dn / hc))`, `count` values.
+    fn qwen4_hc_act(count: usize) -> Kernel {
+        let _ = count;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(tables, dn, u, codes, scales)`, `xmm0` 1/hc: [`Self::qwen4_hc_act`] then its `count`
+    /// values quantized to int8 (`Knobs::qwen4_act_quant`, x86-64).
+    fn qwen4_hc_act_quant(count: usize) -> Kernel {
+        let _ = count;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(tables, up: *const f32, hn, xn)`, `xmm0` 1/hc: `xn = bf16(Σ_s σ(up_s)·hn_s / hc)`, `count`
+    /// columns.
+    fn qwen4_hc_mix(hc: usize, h: usize, count: usize) -> Kernel {
+        let _ = (hc, h, count);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(x: *mut f32, y)`: a stream set to the embedding.
+    fn qwen4_hc_init(h: usize) -> Kernel {
+        let _ = h;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(tables, x: *mut f32, y, gate: *const f32, zero)`, `xmm0` 1/hc: `x += 2σ(gate / hc)·y`,
+    /// then `zero_len` bf16 of `zero` cleared when it is not null.
+    fn qwen4_hc_inject(h: usize, zero_len: usize) -> Kernel {
+        let _ = (h, zero_len);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(call: *const Qwen4PleCall, stream)`: the PLE layer on one stream.
+    fn qwen4_ple(hc: usize, h: usize, taps: usize, dilation: usize, eps: f32) -> Kernel {
+        let _ = (hc, h, taps, dilation, eps);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(call: *const Qwen4NgramCall, task)`: Qwen4's n-gram rows of a block gathered from the
+    /// mapped table (`arch::x86::execution::ngram::gather`).
+    fn qwen4_ngram_gather(spec: crate::jit::execution::abi::Qwen4NgramSpec) -> Kernel {
+        let _ = spec;
+        Err(ExecutionError(
+            "this target has no emitted n-gram gather (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(call: *const Qwen4NgramCall)`: the block's tokens into the n-gram history.
+    fn qwen4_ngram_advance(spec: crate::jit::execution::abi::Qwen4NgramSpec) -> Kernel {
+        let _ = spec;
+        Err(ExecutionError(
+            "this target has no emitted n-gram gather (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(call: *const QsaCall, task)`: one of the QSA indexer's kernels
+    /// (`arch::x86::execution::qsa`).
+    fn qwen4_qsa(
+        kind: crate::jit::execution::abi::QsaKernel,
+        spec: crate::jit::execution::abi::QsaSpec,
+    ) -> Kernel {
+        let _ = (kind, spec);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// Qwen4's `up` projection of a block with the mix of the streams in its epilogue
+    /// ([`crate::jit::execution::abi::Qwen4UpMixCall`], x86-64).
+    fn qwen4_up_mix(gemm: &crate::jit::compile::CompiledGemm, hc: usize, h: usize) -> Kernel {
+        let _ = (gemm, hc, h);
+        Err(ExecutionError(
+            "this target has no fused up projection and mix".into(),
+        ))
+    }
+    /// Qwen4's row kernels of a block of several rows ([`crate::jit::execution::abi::Qwen4Rows`]).
+    fn qwen4_rows(kind: crate::jit::execution::abi::Qwen4Rows) -> Kernel {
+        let _ = kind;
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// The QSA indexer over a block of rows ([`crate::jit::execution::abi::QsaRows`]).
+    fn qwen4_qsa_rows(
+        kind: crate::jit::execution::abi::QsaRows,
+        spec: crate::jit::execution::abi::QsaSpec,
+    ) -> Kernel {
+        let _ = (kind, spec);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
+    }
+    /// `(call: *const QsaRowsAttention, task, scores, scratch)`: a block's attention row by row
+    /// over each row's selection, on the decode's row kernel.
+    fn qwen4_qsa_rows_attention(
+        sdpa: &crate::jit::sdpa::CompiledSdpa,
+        spec: crate::jit::execution::abi::QsaRowsAttentionSpec,
+    ) -> Kernel {
+        let _ = (sdpa, spec);
+        Err(ExecutionError(
+            "this target has no Qwen4 kernels (qwen4_moe: x86-64 only)".into(),
+        ))
     }
 }

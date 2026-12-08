@@ -67,12 +67,28 @@ pub struct Sampler {
     scratch: Vec<(f32, u32)>,
 }
 
+/// The xorshift's first state from the request's `seed`: splitmix64's mix, never 0 (the xorshift's
+/// fixed point). The state was `seed | 1` until 2026-12-05, which gave seeds `2k` and `2k + 1` the
+/// same draws (a probe on MiniCPM5: seeds 2 and 3, 4 and 5, 6 and 7 wrote the same
+/// text at temperature 1).
+fn seed_state(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        z
+    }
+}
+
 impl Sampler {
     pub fn new(config: Sampling) -> Self {
         Sampler {
             config,
             suppressed: Vec::new(),
-            state: config.seed | 1,
+            state: seed_state(config.seed),
             scratch: Vec::new(),
         }
     }
@@ -86,6 +102,17 @@ impl Sampler {
 
     pub fn config(&self) -> Sampling {
         self.config
+    }
+
+    /// Other knobs from the next draw on (temperature, top_k, top_p, min_p; `c.seed` is not read):
+    /// the generator's state goes on, so one request draws from one sequence whatever its knobs
+    /// (herbert-serve's `think_temperature`, switched after `</think>`). Retuned to the same
+    /// knobs, the draws are those of a sampler never retuned.
+    pub fn retune(&mut self, c: Sampling) {
+        self.config = Sampling {
+            seed: self.config.seed,
+            ..c
+        };
     }
 
     /// The next token: `argmax` as is when greedy, a draw otherwise.
@@ -344,5 +371,80 @@ mod suppress_tests {
         // With penalties: still not chosen.
         let mut p = Sampler::new(Sampling::greedy()).suppressing(vec![2]);
         assert_ne!(p.pick(2, &logits, &[0], 0.5, 0.0), 2);
+    }
+
+    #[test]
+    fn every_seed_draws_its_own_sequence() {
+        // Seeds 2k and 2k + 1 drew the same tokens while the state was `seed | 1`.
+        let logits: Vec<u16> = (0..64).map(|i| from_f32((i % 7) as f32 * 0.3)).collect();
+        let draws = |seed: u64| -> Vec<u32> {
+            let mut d = Sampler::new(Sampling {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed,
+            });
+            (0..32).map(|_| d.choose(0, &logits)).collect()
+        };
+        for k in 0..8u64 {
+            assert_ne!(
+                draws(2 * k),
+                draws(2 * k + 1),
+                "seeds {} and {}",
+                2 * k,
+                2 * k + 1
+            );
+        }
+        assert_eq!(draws(5), draws(5));
+        assert_ne!(seed_state(0), 0);
+    }
+
+    /// `retune`: the same knobs give the draws of a sampler never retuned; other knobs go on with
+    /// the same generator.
+    #[test]
+    fn retune_keeps_the_draw_sequence() {
+        let logits: Vec<u16> = (0..64).map(|i| from_f32((i % 11) as f32 * 0.25)).collect();
+        let a = Sampling {
+            temperature: 0.9,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 3,
+        };
+        let b = Sampling {
+            temperature: 0.6,
+            ..a
+        };
+        let mut plain = Sampler::new(a);
+        let mut same = Sampler::new(a);
+        let x: Vec<u32> = (0..40).map(|_| plain.choose(0, &logits)).collect();
+        let y: Vec<u32> = (0..40)
+            .map(|i| {
+                if i == 17 {
+                    same.retune(a);
+                }
+                same.choose(0, &logits)
+            })
+            .collect();
+        assert_eq!(x, y);
+        // Retuned to `b` after 17 draws: the state those 17 draws left, then `b`'s knobs.
+        let mut r = Sampler::new(a);
+        for _ in 0..17 {
+            r.choose(0, &logits);
+        }
+        r.retune(Sampling { seed: 99, ..b });
+        assert_eq!(r.config().seed, 3);
+        assert_eq!(r.config().temperature, 0.6);
+        let mut by_hand = Sampler::new(b);
+        by_hand.state = Sampler::new(a).state;
+        for _ in 0..17 {
+            by_hand.retune(a);
+            by_hand.choose(0, &logits);
+        }
+        by_hand.retune(b);
+        let tail_r: Vec<u32> = (0..20).map(|_| r.choose(0, &logits)).collect();
+        let tail_h: Vec<u32> = (0..20).map(|_| by_hand.choose(0, &logits)).collect();
+        assert_eq!(tail_r, tail_h);
     }
 }

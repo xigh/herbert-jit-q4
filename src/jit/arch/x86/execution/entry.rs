@@ -144,6 +144,55 @@ fn runtime_call(
     Ok(())
 }
 
+/// `--x86-task-grain`: the ticket's byte offset in the session, and the knobs of the hand-out.
+fn x86_ticket_offset() -> i32 {
+    let k = crate::jit::knobs::knobs();
+    let sync = std::mem::offset_of!(ExecutionSession, sync);
+    (if k.ticket_line {
+        sync + std::mem::offset_of!(runtime::Synchronization, ticket_far)
+    } else {
+        sync + std::mem::offset_of!(runtime::Synchronization, ticket)
+    }) as i32
+}
+
+/// The tasks of the node bound at `r14` into `r8` (its `task_count` cell when it has one).
+fn emit_task_count(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+    let mut ready = a.create_label();
+    a.mov(
+        r8,
+        qword_ptr(r14 + std::mem::offset_of!(TaskBinding, tasks) as i32),
+    )?;
+    a.mov(
+        rax,
+        qword_ptr(r14 + std::mem::offset_of!(TaskBinding, task_count) as i32),
+    )?;
+    a.test(rax, rax)?;
+    a.je(ready)?;
+    a.mov(r8, qword_ptr(rax))?;
+    a.set_label(&mut ready)?;
+    a.nop()?;
+    Ok(())
+}
+
+/// `rax` = max(rax, 1), then within `task_chunk_min` and `task_chunk_max` (`r10` scratch).
+fn emit_chunk_bounds(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+    let k = crate::jit::knobs::knobs();
+    a.mov(r10d, 1)?;
+    a.test(rax, rax)?;
+    a.cmove(rax, r10)?;
+    if k.task_chunk_min > 1 {
+        a.mov(r10, k.task_chunk_min as u64)?;
+        a.cmp(rax, r10)?;
+        a.cmovb(rax, r10)?;
+    }
+    if k.task_chunk_max > 0 {
+        a.mov(r10, k.task_chunk_max as u64)?;
+        a.cmp(rax, r10)?;
+        a.cmova(rax, r10)?;
+    }
+    Ok(())
+}
+
 fn emit_inline_barrier(
     a: &mut CodeAssembler,
     spin: Option<u32>,
@@ -226,6 +275,12 @@ fn emit_inline_barrier(
         qword_ptr(rbx + std::mem::offset_of!(RunContext<'_, '_>, participants) as i32),
     )?;
     a.mov(qword_ptr(r10 + remaining), rax)?;
+    // `--x86-task-grain`: the ticket of the node back to zero before the next generation (every
+    // participant has taken its last chunk before arriving; the locked increment orders this
+    // store before the generation).
+    if crate::jit::knobs::knobs().x86_task_grain > 0 {
+        a.mov(qword_ptr(r10 + x86_ticket_offset()), 0)?;
+    }
     a.lock().inc(qword_ptr(r10 + generation))?;
     if spin.is_some() {
         a.mov(rdi, rbx)?;
@@ -419,32 +474,90 @@ fn emit_entry(
                 a.cmova(rcx, r8)?;
                 a.cmp(r12, rcx)?;
                 a.jae(empty)?;
-                match distribution {
-                    Distribution::Contiguous => {
-                        // ceil(tasks / active), without addition overflow.
-                        a.mov(rax, r8)?;
-                        a.xor(edx, edx)?;
-                        a.div(rcx)?;
-                        a.test(rdx, rdx)?;
-                        a.setne(dl)?;
-                        a.movzx(edx, dl)?;
-                        a.add(rax, rdx)?;
-                        a.mov(r15, r12)?;
-                        a.imul_2(r15, rax)?;
-                        a.add(rax, r15)?;
-                        a.cmp(rax, r8)?;
-                        a.cmova(rax, r8)?;
-                        a.mov(qword_ptr(rsp), rax)?;
-                        a.mov(qword_ptr(rsp + 8), 1)?;
-                    }
-                    Distribution::Cyclic => {
-                        a.mov(r15, r12)?;
-                        a.mov(qword_ptr(rsp), r8)?;
-                        a.mov(qword_ptr(rsp + 8), rcx)?;
-                    }
+                // `--x86-task-grain`: the tasks taken by ticket, chunk after chunk; only a node
+                // that keeps its barrier (the barrier sets the ticket back to
+                // zero).
+                let knobs = crate::jit::knobs::knobs();
+                let mut grab = (knobs.x86_task_grain > 0 && keep_barrier).then(|| a.create_label());
+                if grab.is_some() {
+                    // [rsp + 16] = active · grain; [rsp + 8] = the chunk, max(1, tasks / (active ·
+                    // grain)), bounded.
+                    a.mov(rax, knobs.x86_task_grain as u64)?;
+                    a.imul_2(rax, rcx)?;
+                    a.mov(qword_ptr(rsp + 16), rax)?;
+                    a.mov(r10, rax)?;
+                    a.mov(rax, r8)?;
+                    a.xor(edx, edx)?;
+                    a.div(r10)?;
+                    emit_chunk_bounds(a)?;
+                    a.mov(qword_ptr(rsp + 8), rax)?;
                 }
-                a.cmp(r15, qword_ptr(rsp))?;
-                a.jae(empty)?;
+                if let Some(g) = grab.as_mut() {
+                    a.set_label(g)?;
+                    if knobs.x86_task_guided {
+                        // The chunk from the remaining tasks (the read is a hint, the `xadd` below
+                        // is what counts).
+                        emit_task_count(a)?;
+                        a.mov(
+                            r10,
+                            qword_ptr(
+                                rbx + std::mem::offset_of!(RunContext<'_, '_>, session) as i32,
+                            ),
+                        )?;
+                        a.mov(rax, qword_ptr(r10 + x86_ticket_offset()))?;
+                        a.cmp(rax, r8)?;
+                        a.jae(empty)?;
+                        a.mov(r10, r8)?;
+                        a.sub(r10, rax)?;
+                        a.mov(rax, r10)?;
+                        a.xor(edx, edx)?;
+                        a.div(qword_ptr(rsp + 16))?;
+                        emit_chunk_bounds(a)?;
+                        a.mov(qword_ptr(rsp + 8), rax)?;
+                    }
+                    a.mov(
+                        r10,
+                        qword_ptr(rbx + std::mem::offset_of!(RunContext<'_, '_>, session) as i32),
+                    )?;
+                    a.mov(rax, qword_ptr(rsp + 8))?;
+                    a.lock().xadd(qword_ptr(r10 + x86_ticket_offset()), rax)?;
+                    a.mov(r15, rax)?;
+                    emit_task_count(a)?;
+                    a.cmp(r15, r8)?;
+                    a.jae(empty)?;
+                    a.mov(rax, r15)?;
+                    a.add(rax, qword_ptr(rsp + 8))?;
+                    a.cmp(rax, r8)?;
+                    a.cmova(rax, r8)?;
+                    a.mov(qword_ptr(rsp), rax)?;
+                } else {
+                    match distribution {
+                        Distribution::Contiguous => {
+                            // ceil(tasks / active), without addition overflow.
+                            a.mov(rax, r8)?;
+                            a.xor(edx, edx)?;
+                            a.div(rcx)?;
+                            a.test(rdx, rdx)?;
+                            a.setne(dl)?;
+                            a.movzx(edx, dl)?;
+                            a.add(rax, rdx)?;
+                            a.mov(r15, r12)?;
+                            a.imul_2(r15, rax)?;
+                            a.add(rax, r15)?;
+                            a.cmp(rax, r8)?;
+                            a.cmova(rax, r8)?;
+                            a.mov(qword_ptr(rsp), rax)?;
+                            a.mov(qword_ptr(rsp + 8), 1)?;
+                        }
+                        Distribution::Cyclic => {
+                            a.mov(r15, r12)?;
+                            a.mov(qword_ptr(rsp), r8)?;
+                            a.mov(qword_ptr(rsp + 8), rcx)?;
+                        }
+                    }
+                    a.cmp(r15, qword_ptr(rsp))?;
+                    a.jae(empty)?;
+                }
                 a.set_label(&mut tasks)?;
                 for (i, reg) in [rdi, rsi, rdx, rcx, r8, r9].into_iter().enumerate() {
                     let offset = (std::mem::offset_of!(TaskBinding, arguments)
@@ -489,9 +602,17 @@ fn emit_entry(
                     )?;
                 }
                 a.call(kernels[kernel])?;
-                a.add(r15, qword_ptr(rsp + 8))?;
-                a.cmp(r15, qword_ptr(rsp))?;
-                a.jb(tasks)?;
+                if let Some(g) = grab {
+                    // One task after the other within the chunk, then the next chunk.
+                    a.inc(r15)?;
+                    a.cmp(r15, qword_ptr(rsp))?;
+                    a.jb(tasks)?;
+                    a.jmp(g)?;
+                } else {
+                    a.add(r15, qword_ptr(rsp + 8))?;
+                    a.cmp(r15, qword_ptr(rsp))?;
+                    a.jb(tasks)?;
+                }
                 a.set_label(&mut empty)?;
                 a.nop()?;
             }

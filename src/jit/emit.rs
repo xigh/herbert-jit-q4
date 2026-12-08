@@ -170,6 +170,9 @@ pub struct NeonOptions {
     /// emulated with `pmaddubsw`/`pmaddwd`), for a CPU without AVX. Forced by `--q4-sse42` /
     /// `--int8-sse42`; ignored off x86.
     pub w_sse42: bool,
+    /// x86-64, with `w_q4`: the form of the Q4 scales (`jit::int8::q4_s16`): 0 f32, 1 or 2 their
+    /// high 16 bits (`int8::Q4_S16_GROUP_BYTES`). Set per shape by the plan.
+    pub q4_s16: u8,
 }
 
 impl Default for NeonOptions {
@@ -188,6 +191,7 @@ impl Default for NeonOptions {
             w_int8: false,
             w_q4: false,
             w_sse42: false,
+            q4_s16: 0,
             q4_grid8: true,
             q4_head_int8: false,
             w_f16: false,

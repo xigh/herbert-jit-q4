@@ -58,6 +58,21 @@ pub enum Family {
     Falcon,
 }
 
+/// A file of the model's directory: `dir/name`, else `dir/tokenizer-compat/name` (Qwen4 ships its
+/// `tokenizer.json` and its Jinja template there, its reference tokenizer being tiktoken's).
+pub fn model_file(dir: &Path, name: &str) -> std::path::PathBuf {
+    let p = dir.join(name);
+    if p.exists() {
+        return p;
+    }
+    let c = dir.join("tokenizer-compat").join(name);
+    if c.exists() {
+        c
+    } else {
+        p
+    }
+}
+
 impl Family {
     /// From the checkpoint's `config.json`: a `model_type` that starts with `qwen3_5` is Qwen3.5,
     /// `qwen2` is Qwen2.5, `granitemoe` or `granite` is Granite 3, `mistral3` or `ministral3`
@@ -79,8 +94,12 @@ impl Family {
             Some("llama") if tagged_turns(model_dir) => Family::Falcon,
             Some("llama" | "nemotron") => Family::Chatml,
             // Qwen3 (Chocolatine 2 among its fine-tunes) speaks as Qwen3.5: the same markers, its
-            // calls in JSON.
-            Some(t) if t.starts_with("qwen3_5") || t == "qwen3" => Family::Qwen,
+            // calls in JSON. Qwen4 (`qwen4_moe`): Qwen3.5's markers and XML calls; its
+            // template sets the reasoning effort from `enable_thinking` (`high` or
+            // `off`).
+            Some(t) if t.starts_with("qwen3_5") || t.starts_with("qwen4") || t == "qwen3" => {
+                Family::Qwen
+            }
             Some("smollm3") => Family::Smol,
             // Qwen3-VL (`qwen3_vl_moe`) and Qwen3-2507 (`qwen3_moe`), Instruct and Thinking alike,
             // speak as Qwen2.5: their calls in JSON between `<tool_call>` and

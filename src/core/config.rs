@@ -312,6 +312,58 @@ pub struct Config {
     /// The text model of Qwen3-VL (`qwen3_vl_moe_text`): the multimodal RoPE and the deepstack
     /// inputs. `None` elsewhere.
     pub qwen_vl: Option<QwenVlConfig>,
+    /// `qwen4_moe` (Qwen4-35B-A3B): what it adds to `qwen3_5_moe` ([`Qwen4Config`]); `None`
+    /// elsewhere.
+    pub qwen4: Option<Qwen4Config>,
+}
+
+/// What `qwen4_moe` (Qwen4-35B-A3B, transformers' `modeling_qwen4_moe.py`) adds to `qwen3_5_moe`.
+///
+/// - The residual is `hc` streams of `hidden_size` (the embedding repeated). Before each mixer and
+///   each MLP a gated mixer of the streams (`Qwen4MoeTextGatedResidual`) stands for the pre-norm:
+///   `hn = (1 + w)·rms(x)` per stream, `u = silu(down·hn / hc)`, the block's input `Σ_s
+///   σ(up·u)_s·hn_s / hc`; the block's output `y` is then injected into each stream, `x_s +=
+///   2·σ(inject·hn / hc)_s · y`. The model ends on a mixer without injection, which feeds the head
+///   (no final norm).
+/// - The n-gram embedding (PLE) of `ple_layers` (0-indexed; the checkpoint's `ple_layer_ids` are
+///   1-indexed): hashed rows gathered on the host, a key per stream and one value, a gate per
+///   stream, a depthwise conv of `ple_conv` taps at dilation `ngram`, added to the streams before
+///   the layer's mixer.
+/// - The DeltaNet's gated norm multiplies by `σ(z)` (`output_gate_type` `sigmoid`) when
+///   `dn_gate_sigmoid`.
+/// - QSA attention: every position visible up to `budget + compress − 1` positions; beyond, an
+///   indexer selects the `budget / compress` groups of `compress` tokens of the highest scores plus
+///   the incomplete group (`Qwen4MoeTextQSAIndexer`, `jit::schedule::qwen4`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4Config {
+    pub hc: usize,
+    pub lowrank: usize,
+    pub ple_layers: Vec<usize>,
+    pub ple_dim: usize,
+    pub ple_conv: usize,
+    pub ngram: usize,
+    pub heads_per_ngram: usize,
+    /// The token that starts an n-gram segment and pads the history (`eos_token_id`, the first of
+    /// a list).
+    pub eos: u32,
+    pub dn_gate_sigmoid: bool,
+    pub budget: usize,
+    pub compress: usize,
+    /// The QSA indexer: query heads (`indexer_n_heads`), key heads (`indexer_kv_heads`, one), head
+    /// width (`indexer_head_dim`).
+    pub idx_heads: usize,
+    pub idx_kv_heads: usize,
+    pub idx_dim: usize,
+}
+
+/// Qwen4: the positions the engine takes at most (`max_position_embeddings` declares 1 048 576).
+pub const QWEN4_MAX_POSITIONS: usize = 262_144;
+
+impl Qwen4Config {
+    /// The positions the attention sees whole without the QSA indexer.
+    pub fn dense_positions(&self) -> usize {
+        self.budget + self.compress - 1
+    }
 }
 
 /// The text model of a Qwen3-VL checkpoint (`qwen3_vl_moe`, `Qwen3VLMoeTextModel`): what differs
@@ -450,18 +502,74 @@ impl Config {
             // LFM3-VL (`lfm3_vl`): the text model under `text_config`.
             return Self::from_lfm2(text, model_type);
         }
-        if !["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
-            .contains(&model_type.as_str())
+        if ![
+            "qwen3_5",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
+        ]
+        .contains(&model_type.as_str())
         {
             return Err(HerbertError::Config(format!(
-                "model_type {model_type:?}: this engine serves qwen3_5 and qwen3_5_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl (text), qwen3_vl_moe (text), smollm3, llama, apertus, nemotron, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
+                "model_type {model_type:?}: this engine serves qwen3_5, qwen3_5_moe and qwen4_moe (text), gemma4, qwen2, qwen3, qwen3_moe, qwen3_vl (text), qwen3_vl_moe (text), smollm3, llama, apertus, nemotron, granite, granitemoe, granitemoehybrid, ministral3, lfm2, lfm2_moe, lfm3"
             )));
         }
         let head_dim = usize_of("head_dim")?;
         let num_layers = usize_of("num_hidden_layers")?;
         // `qwen3_5_moe`: the sparse layers (every one unless `mlp_only_layers` or
         // `decoder_sparse_step` say otherwise); their dense MLP is the shared expert.
-        let qwen_moe = if model_type.starts_with("qwen3_5_moe") {
+        let is_qwen4 = model_type.starts_with("qwen4_moe");
+        let qwen4 = if is_qwen4 {
+            let eos = match field("eos_token_id") {
+                Some(Value::Array(a)) => a.first().and_then(Value::as_u64),
+                Some(v) => v.as_u64(),
+                None => None,
+            }
+            .ok_or_else(|| missing("eos_token_id"))? as u32;
+            let ple_ids: Vec<usize> = field("ple_layer_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|i| i as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ple_ids.contains(&0) {
+                return Err(HerbertError::Config(
+                    "config.json: ple_layer_ids are 1-indexed, 0 is not a layer".into(),
+                ));
+            }
+            let gate = field("output_gate_type")
+                .and_then(Value::as_str)
+                .unwrap_or("silu");
+            if !matches!(gate, "silu" | "sigmoid") {
+                return Err(HerbertError::Config(format!(
+                    "config.json: output_gate_type {gate:?} (silu or sigmoid)"
+                )));
+            }
+            Some(Qwen4Config {
+                hc: usize_of("hc_count")?,
+                lowrank: usize_of("hc_lowrank")?,
+                ple_layers: ple_ids.iter().map(|i| i - 1).collect(),
+                ple_dim: usize_of("ple_embed_dim").or_else(|_| usize_of("hidden_size"))?,
+                ple_conv: usize_of("ple_conv_kernel_size").unwrap_or(4),
+                ngram: usize_of("ngram_size").unwrap_or(3),
+                heads_per_ngram: usize_of("heads_per_ngram").unwrap_or(8),
+                eos,
+                dn_gate_sigmoid: gate == "sigmoid",
+                budget: usize_of("indexer_budget")?,
+                compress: usize_of("indexer_compress_ratio")?,
+                idx_heads: usize_of("indexer_n_heads")?,
+                idx_kv_heads: usize_of("indexer_kv_heads").unwrap_or(1),
+                idx_dim: usize_of("indexer_head_dim")?,
+            })
+        } else {
+            None
+        };
+        let qwen_moe = if model_type.starts_with("qwen3_5_moe") || is_qwen4 {
             let only: Vec<usize> = field("mlp_only_layers")
                 .and_then(Value::as_array)
                 .map(|v| {
@@ -556,7 +664,20 @@ impl Config {
             norm_type: NormType::GemmaRMSNorm,
             rope_theta,
             rotary_ndims,
-            max_position_embeddings: usize_of("max_position_embeddings")?,
+            // Qwen4: 1 048 576 positions declared; capped at QWEN4_MAX_POSITIONS (the RoPE tables
+            // are computed for every position at load, 256 MB of f32 at 1 048 576;
+            // Qwen3.6's 262 144 in production).
+            max_position_embeddings: match &qwen4 {
+                Some(_) => {
+                    let declared = usize_of("max_position_embeddings")?;
+                    let n = declared.min(QWEN4_MAX_POSITIONS);
+                    if n < declared {
+                        eprintln!("[config] qwen4_moe: {n} positions at most of the {declared} declared (the RoPE tables of every position are computed at load)");
+                    }
+                    n
+                }
+                None => usize_of("max_position_embeddings")?,
+            },
             tie_word_embeddings: root
                 .get("tie_word_embeddings")
                 .or_else(|| text.get("tie_word_embeddings"))
@@ -566,9 +687,11 @@ impl Config {
                 .and_then(Value::as_str)
                 .unwrap_or("silu")
                 .to_string(),
-            attn_output_gate: field("attn_output_gate")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            // Qwen4's `q_proj` always carries the gate (its config has no `attn_output_gate`).
+            attn_output_gate: is_qwen4
+                || field("attn_output_gate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             qk_norm: true,
             qkv_bias: false,
             layer_types,
@@ -587,6 +710,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
+            qwen4,
         };
         config.validate()?;
         Ok(config)
@@ -723,6 +847,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -1032,6 +1157,7 @@ impl Config {
             no_rope,
             lfm3: None,
             qwen_vl,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -1148,6 +1274,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -1277,6 +1404,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -1427,6 +1555,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3: None,
             qwen_vl: None,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -1641,6 +1770,7 @@ impl Config {
             no_rope: Vec::new(),
             lfm3,
             qwen_vl: None,
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)

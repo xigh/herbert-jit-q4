@@ -40,6 +40,8 @@ pub fn causal_batch_width() -> usize {
 /// `model` and `delta_packs`, so it is declared first and dropped first.
 pub struct Engine {
     layers: Vec<LayerWeights<'static>>,
+    /// Qwen4: the MTP layer's weights (`--tune mtp.draft=N`), borrowed from `model` as `layers`.
+    mtp_layer: Option<LayerWeights<'static>>,
     model: Box<Model>,
     #[allow(dead_code)]
     delta_packs: Vec<Option<DeltaPacks>>,
@@ -92,6 +94,14 @@ pub struct Engine {
     /// `HERBERT_PREFILL_PROFILE=1`: the traces of the prefill calls folded until the end of the
     /// prefill.
     prefill_profile: Option<Box<crate::engine::prefill_profile::PrefillProfile>>,
+    /// Qwen4's MTP behind the server ([`Self::prefill_until_mtp`]): the prompt's last row, its
+    /// position and the main model's streams there, whose MTP row waits for the token after it
+    /// (the next piece's first, or the first token generated). Dropped by whatever else moves
+    /// the state.
+    mtp_pending: Option<(usize, Vec<f32>)>,
+    /// The time of an ordinary decode step (seconds), for [`Self::generate_mtp`]'s
+    /// `Knobs::mtp_inline` ([`Self::set_mtp_decode_step`]).
+    mtp_decode_step: Option<f64>,
 }
 
 impl Engine {
@@ -144,6 +154,39 @@ impl Engine {
                 adjusted.kernels.prefill_pass
             );
         }
+        // Qwen4 (`qwen4_moe`) and Qwen3.5/3.6 MoE (`qwen3_5_moe`): bigger prefill passes, chosen
+        // 2026-12-07 from sweeps on a Ryzen 9 9900X: Qwen4 2048 (4 000 tokens 346 → 542 tokens/s
+        // against 256; 4096 slower, +0.7 GiB), Qwen3.6-35B-A3B 4096 (399 → 750); the same
+        // bits, the decode unchanged. A pass given on the command line is kept
+        // (`Knobs::prefill_pass_explicit`, 256 included); other families keep 256 (not
+        // measured).
+        if adjusted.kernels.prefill_pass == crate::jit::schedule::PREFILL_PASS_DEFAULT
+            && !adjusted.kernels.prefill_pass_explicit
+        {
+            let pass = match config.as_ref() {
+                Some(c) if c.qwen4.is_some() => Some(2048),
+                Some(c) if c.model_type.starts_with("qwen3_5_moe") => Some(4096),
+                _ => None,
+            };
+            if let Some(p) = pass {
+                adjusted.kernels.prefill_pass = p;
+                eprintln!(
+                    "[tuning] {}: prefill pass {p}",
+                    config.as_ref().map_or("", |c| c.model_type.as_str())
+                );
+            }
+        }
+        // Qwen4: the projections in bands of 64 rows (`Knobs::gemm_band`). Measured on a Ryzen 9
+        // 9900X (5 interleaved rounds, prefill pass 2048, identical ids): prefill 552.1 → 574.1
+        // tokens/s at 1 184 tokens, 551.1 → 573.4 at 4 000 (+4.0 %); bands of 32 and 128 gain less.
+        // The same bits. Other families keep 0 (not yet measured). A band given on the command
+        // line is kept.
+        if !adjusted.kernels.gemm_band_explicit
+            && config.as_ref().is_some_and(|c| c.qwen4.is_some())
+        {
+            adjusted.kernels.gemm_band = 64;
+            eprintln!("[tuning] qwen4_moe: projections in bands of 64 rows");
+        }
         // Apertus: `--q4` loads 4-bit weights, as for every other model. Measured on 6 December
         // 2026 (Ryzen 5 5500GT, AVX2 without VNNI, 2 × 1 020 positions against transformers bf16):
         // KL fr/en of Q4 0.73/0.57 (0.5B), 0.51/0.40 (1.5B), 0.32/0.28 (4B), within 2 % of
@@ -153,7 +196,8 @@ impl Engine {
         // simulation (9900X, five prompts, last position only) had pointed the other way.
         // `HERBERT_APERTUS_INT8=1` still loads int8 weights, to compare on VNNI or NEON machines.
         // Either way the choice is said at load, in one `[weights]` line.
-        if config.as_ref().is_some_and(|c| c.model_type == "apertus") && adjusted.kernels.neon.w_q4 {
+        if config.as_ref().is_some_and(|c| c.model_type == "apertus") && adjusted.kernels.neon.w_q4
+        {
             if std::env::var("HERBERT_APERTUS_INT8").is_ok_and(|v| v == "1") {
                 adjusted.kernels.neon.w_q4 = false;
                 adjusted.kernels.neon.w_int8 = true;
@@ -190,15 +234,47 @@ impl Engine {
         } else {
             1.0
         };
+        // Qwen4: the 4-bit layout's own ratio, 320 bytes for 512 weights of 1 024 bytes
+        // (`int8::Q4_GROUP_BYTES`), the head int8 (`--q4-head-int8`) ignored: 0.36 refuses
+        // the whole model (70 GB of bf16, 25 GB at 0.36 plus the margin) on a machine of 29
+        // GB that holds it.
+        let qwen4_model = config.as_ref().is_some_and(|c| c.qwen4.is_some());
+        // `q4.scale16`: 288 bytes (`int8::Q4_S16_GROUP_BYTES`).
+        let group = if cfg!(target_arch = "x86_64")
+            && tuning.kernels.q4_scale16 != 0
+            && kernels.q4_grid8
+            && !kernels.w_sse42
+        {
+            crate::jit::int8::Q4_S16_GROUP_BYTES
+        } else {
+            crate::jit::int8::Q4_GROUP_BYTES
+        };
+        let factor = if qwen4_model && kernels.w_int8 && kernels.w_q4 {
+            group as f64 / (2 * 16 * crate::jit::int8::GROUP) as f64
+        } else {
+            factor
+        };
         let embed_bytes = gemma_config
             .as_ref()
             .map_or(0, |c| (2 * c.vocab_size * c.hidden_size) as u64);
-        let matrices = crate::core::memory::checkpoint_bytes(model_dir).saturating_sub(table_bytes);
+        // Qwen4: the tensors the engine reads, from the index (its shards also hold the n-gram
+        // tables, read in place, and a truncated checkpoint points at the whole model's
+        // shards).
+        let qwen4 = config.as_ref().is_some_and(|c| c.qwen4.is_some());
+        if qwen4 && !cfg!(target_arch = "x86_64") {
+            return Err(HerbertError::Backend("qwen4_moe: its kernels (the residual streams, the PLE) are emitted for x86-64 only for now".to_string()));
+        }
+        let matrices = if qwen4 {
+            crate::jit::qwen4::loaded_bytes(&crate::model::loader::resolve_model_dir(model_dir)?)?
+        } else {
+            crate::core::memory::checkpoint_bytes(model_dir).saturating_sub(table_bytes)
+        };
         crate::core::memory::refuse_if_it_cannot_fit(
             "weights",
             (matrices as f64 * factor) as u64 + if factor < 1.0 { embed_bytes } else { 0 },
         )?;
         let started = Instant::now();
+        crate::jit::int8::q4_s16_count_reset();
         let (config, model) = crate::engine::loader::load_bf16_model(model_dir, true)?;
         let model = Box::new(model);
         let geo = geometry::geometry(&config, &model)?;
@@ -211,6 +287,8 @@ impl Engine {
                 &delta_packs,
             ))
         };
+        let mtp_layer: Option<LayerWeights<'static>> =
+            unsafe { std::mem::transmute(crate::engine::weights_of::mtp_layer_weights(&model)) };
         let load_seconds = started.elapsed().as_secs_f64();
 
         let mounted = Instant::now();
@@ -247,7 +325,11 @@ impl Engine {
             cfg!(target_arch = "aarch64")
         };
         let rows_by_expert = !tuning.moe_row_prefill && tuning.kernels.neon.w_int8 && int8_experts;
-        let max_batch = if moe && !rows_by_expert {
+        // Qwen4 (x86-64 only): blocks of rows as `qwen3_5_moe` (`--prefill-pass 1`
+        // for one row per block).
+        let max_batch = if (moe && !rows_by_expert)
+            || (model.config.qwen4.is_some() && !cfg!(target_arch = "x86_64"))
+        {
             1
         } else {
             causal_batch_width()
@@ -338,8 +420,11 @@ impl Engine {
         let kv_bytes: u64 = plan_kv
             .iter()
             .map(|p| match p {
+                // Qwen4: the compressed keys of the QSA indexer after the values.
                 crate::jit::PlanKv::Own(head_dim) => {
-                    (4 * geo.shape.n_kv_heads * reserved * head_dim) as u64
+                    (4 * geo.shape.n_kv_heads * reserved * head_dim
+                        + 2 * reserved * geo.shape.qwen4.map_or(0, |q| q.qsa.words_per_position()))
+                        as u64
                 }
                 crate::jit::PlanKv::Absent => 0,
             })
@@ -356,8 +441,25 @@ impl Engine {
             geo.delta,
             tuning.executor_options(),
         )?;
+        // Qwen4: the n-gram tables of its PLE layers, read in place from the shards or from the
+        // int8 table (`--tune ple.ngram`).
+        if let Some(q) = &model.config.qwen4 {
+            let dir = crate::model::loader::resolve_model_dir(model_dir)?;
+            let tables = crate::jit::qwen4::open_tables(
+                &dir,
+                q,
+                model.config.vocab_size,
+                &tuning.ple_ngram,
+            )?;
+            runner.set_qwen4_ngram(tables)?;
+        }
+        // Qwen4's MTP (`--tune mtp.draft=N`): its state before the mount, which then lowers its
+        // regimes.
+        if mtp_layer.is_some() {
+            runner.enable_mtp(tuning.kernels.mtp_draft)?;
+        }
         {
-            let weights = Self::borrow_weights(&model, &layers);
+            let weights = Self::borrow_weights(&model, &layers, &mtp_layer);
             runner.mount_execution(
                 &weights,
                 MountOptions {
@@ -371,8 +473,14 @@ impl Engine {
             )?;
         }
         let mount_seconds = mounted.elapsed().as_secs_f64();
+        if let Some(r) = crate::jit::int8::q4_s16_report() {
+            eprintln!("[int8] {r}");
+        }
         let faulted = Instant::now();
-        let touched = Self::fault_in(&model, &layers, threads.max(1));
+        let touched = Self::fault_in(&model, &layers, threads.max(1))
+            + mtp_layer.as_ref().map_or(0, |l| {
+                Self::fault_in(&model, std::slice::from_ref(l), threads.max(1))
+            });
         eprintln!(
             "[engine] {:.2} GiB of weights touched in {:.3} s",
             touched as f64 / (1u64 << 30) as f64,
@@ -386,6 +494,7 @@ impl Engine {
         );
         Ok(Engine {
             layers,
+            mtp_layer,
             model,
             delta_packs,
             config,
@@ -413,6 +522,8 @@ impl Engine {
             lfm3_tower: None,
             lfm3_tokens: Vec::new(),
             prefill_profile: profile.then(Default::default),
+            mtp_pending: None,
+            mtp_decode_step: None,
         })
     }
 
@@ -445,6 +556,7 @@ impl Engine {
     /// another count). The tower and the audio regime are mounted at the first recording.
     /// `HERBERT_JIT_FEATS=FILE` writes the soft tokens in f32, `HERBERT_AUDIO_TIMES=1` the times.
     pub fn prefill_audio(&mut self, wave: &[f32], soft: usize) -> Result<()> {
+        self.mtp_pending = None;
         if self.audio().is_none() {
             return Err(HerbertError::Backend(
                 "no audio block in this engine's reservation".into(),
@@ -483,7 +595,7 @@ impl Engine {
                     ))
                 }
             };
-            let weights = Self::borrow_weights(&self.model, &self.layers);
+            let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
             // SAFETY: the table is the tower's own buffer, on the heap; the engine keeps the tower
             // (`self.audio_tower`) for its life.
             unsafe { self.runner.mount_audio(&weights, tower.table(), rows)? };
@@ -510,7 +622,7 @@ impl Engine {
             std::fs::write(path, f)?;
         }
         let t = Instant::now();
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         let mut at = 0;
         while at < got {
             let n = (got - at).min(rows);
@@ -601,6 +713,7 @@ impl Engine {
         soft: usize,
         budget: usize,
     ) -> Result<()> {
+        self.mtp_pending = None;
         if self.qwen_vision.is_some() || self.lfm3_vision.is_some() {
             let own = self.default_image_budget();
             if budget != own {
@@ -641,7 +754,7 @@ impl Engine {
                 workers,
                 budget.max(rows),
             )?;
-            let weights = Self::borrow_weights(&self.model, &self.layers);
+            let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
             // SAFETY: the table is the tower's own buffer, on the heap; the engine keeps the tower
             // (`self.tower`) for its life.
             unsafe {
@@ -677,7 +790,7 @@ impl Engine {
             std::fs::write(path, f)?;
         }
         let t = Instant::now();
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         // Blocks of `rows` (one block when the image's rows see one another: `got ≤ rows`, the
         // embedder's limit).
         let mut at = 0;
@@ -874,7 +987,7 @@ impl Engine {
             std::fs::write(path, f)?;
         }
         let rows = crate::engine::vision::IMAGE_ROWS;
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         if self.qwen_table != (table.as_ptr() as usize, table.len()) {
             let t0 = Instant::now();
             // SAFETY: the table of the tower the engine keeps; a table at another address is
@@ -985,7 +1098,7 @@ impl Engine {
                 &self.runner,
                 workers,
             )?;
-            let weights = Self::borrow_weights(&self.model, &self.layers);
+            let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
             // SAFETY: the table is the tower's own buffer, on the heap; the engine keeps the tower
             // (`self.lfm3_tower`) for its life.
             unsafe { self.runner.mount_audio(&weights, tower.table(), rows)? };
@@ -1012,7 +1125,7 @@ impl Engine {
             std::fs::write(path, f)?;
         }
         let t = Instant::now();
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         let mut at = 0;
         while at < got {
             let n = (got - at).min(rows);
@@ -1091,7 +1204,11 @@ impl Engine {
         bytes
     }
 
-    fn borrow_weights<'a>(model: &'a Model, layers: &'a [LayerWeights<'a>]) -> ModelWeights<'a> {
+    fn borrow_weights<'a>(
+        model: &'a Model,
+        layers: &'a [LayerWeights<'a>],
+        mtp_layer: &'a Option<LayerWeights<'a>>,
+    ) -> ModelWeights<'a> {
         ModelWeights {
             embed: &model.embed_tokens,
             layers,
@@ -1104,6 +1221,13 @@ impl Engine {
                     proj_norm: &p.proj_norm,
                 }),
             }),
+            hc_mixer: model
+                .hc_mixer
+                .as_ref()
+                .map(crate::engine::weights_of::hyper_weights),
+            mtp: mtp_layer
+                .as_ref()
+                .and_then(|l| crate::engine::weights_of::mtp_weights(model, l)),
         }
     }
 
@@ -1131,6 +1255,7 @@ impl Engine {
 
     /// Back to position zero: KV cache, DeltaNet states and position cleared.
     pub fn reset(&mut self) {
+        self.mtp_pending = None;
         self.runner.reset();
         if self.qwen_vision.is_some() && (self.rope_shift != 0 || self.rope_clean_from != 0) {
             let _ = self.write_text_rope(0, 0);
@@ -1140,6 +1265,7 @@ impl Engine {
     /// Keep the first `p` positions of the state (`p ≤ pos`): what the server
     /// keeps of the previous request when the next one shares that prefix.
     pub fn truncate(&mut self, p: usize) -> Result<()> {
+        self.mtp_pending = None;
         self.runner.truncate(p)
     }
 
@@ -1147,6 +1273,7 @@ impl Engine {
     /// the greedy token of the last row. The second turn of a conversation calls
     /// this with only its new rows.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+        self.mtp_pending = None;
         if tokens.is_empty() {
             return Err(HerbertError::Backend("prefill of zero tokens".to_string()));
         }
@@ -1159,7 +1286,7 @@ impl Engine {
                 .prefill_until(tokens, &mut || false)
                 .map(|t| t.expect("never stopped"));
         }
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         let sw = crate::engine::prefill_profile::context_switches();
         let t = std::time::Instant::now();
         self.runner.prefill_mounted(&weights, tokens, None)?;
@@ -1203,12 +1330,13 @@ impl Engine {
         max_steps: usize,
         step: &mut dyn FnMut(u32, &[u16]) -> Result<Option<u32>>,
     ) -> Result<usize> {
+        self.mtp_pending = None;
         let room = self.reserved.saturating_sub(self.runner.pos());
         let max_steps = max_steps.min(room);
         if max_steps == 0 {
             return Ok(0);
         }
-        let weights = Self::borrow_weights(&self.model, &self.layers);
+        let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
         self.runner
             .generate_mounted(&weights, first, max_steps, step)
     }
@@ -1249,6 +1377,7 @@ impl Engine {
 
     /// Replace the state by `slot`, rewound to position `p`.
     pub fn restore(&mut self, slot: &Instantaneous, p: usize) -> Result<()> {
+        self.mtp_pending = None;
         self.runner.reset();
         self.runner.restore_from(slot, p)
     }
@@ -1266,6 +1395,7 @@ impl Engine {
         tokens: &[u32],
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>> {
+        self.mtp_pending = None;
         if tokens.is_empty() {
             return Err(HerbertError::Backend("prefill of zero tokens".to_string()));
         }
@@ -1285,7 +1415,7 @@ impl Engine {
                 return self.prefill(piece).map(Some);
             }
             self.room_for(piece.len())?;
-            let weights = Self::borrow_weights(&self.model, &self.layers);
+            let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
             let sw = crate::engine::prefill_profile::context_switches();
             let t = std::time::Instant::now();
             self.runner.prefill_mounted_headless(&weights, piece)?;
@@ -1322,6 +1452,551 @@ impl Engine {
     }
 
     /// Rows of one block of the mounted prefill.
+    /// Qwen4's MTP: drafts per verification, 0 when off (`--tune mtp.draft=N`).
+    pub fn mtp_draft(&self) -> usize {
+        self.runner.mtp_draft()
+    }
+
+    /// Qwen4's MTP: rows of the verification regime.
+    pub fn mtp_width(&self) -> usize {
+        self.runner.mtp_width()
+    }
+
+    /// `HERBERT_DECODE_PROFILE=N`: the stamps of the last decode call (`rows` tokens in `seconds`),
+    /// by operator, on stderr (the prefill profile's report).
+    pub fn decode_profile_report(&self, rows: usize, seconds: f64) {
+        if let (Some(plan), Some(trace)) = (
+            self.runner.execution_plan(false),
+            self.runner.execution_sync_trace(),
+        ) {
+            let mut p = crate::engine::prefill_profile::PrefillProfile::new();
+            p.fold(plan.labels(), &trace, rows, seconds, (0, 0));
+            p.report();
+        }
+    }
+
+    /// The time of an ordinary decode step that [`Self::generate_mtp`] compares the drafts' time
+    /// with (`Knobs::mtp_inline`); `None` = no comparison (the drafts throughout).
+    pub fn set_mtp_decode_step(&mut self, seconds: Option<f64>) {
+        self.mtp_decode_step = seconds;
+    }
+
+    /// Qwen4's MTP, its pieces (measurements): the state taken, restored, a verification, the MTP
+    /// layer.
+    pub fn mtp_take(&mut self) -> Result<()> {
+        self.runner.mtp_take()
+    }
+    pub fn mtp_restore(&mut self) -> Result<()> {
+        self.runner.mtp_restore()
+    }
+    pub fn mtp_verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.runner.mtp_verify(tokens).map(|g| g.to_vec())
+    }
+    pub fn mtp_run(&mut self, tokens: &[u32], position: usize) -> Result<u32> {
+        self.runner.mtp_run(tokens, position, false)
+    }
+
+    /// `HERBERT_MTP_PROFILE=1`: the stamps of the last verification (`verify`) or decode step, by
+    /// operator, on stderr.
+    pub fn mtp_profile_report(&self, verify: bool, rows: usize, seconds: f64) {
+        let plan = if verify {
+            self.runner.mtp_verify_plan()
+        } else {
+            self.runner.execution_plan(false)
+        };
+        if let (Some(plan), Some(trace)) = (plan, self.runner.execution_sync_trace()) {
+            let mut p = crate::engine::prefill_profile::PrefillProfile::new();
+            p.fold(plan.labels(), &trace, rows, seconds, (0, 0));
+            p.report();
+        }
+    }
+
+    /// Qwen4's MTP: [`Self::prefill`] by blocks of the prefill, the MTP layer run over each block's
+    /// rows after it (its K/V), the last row's with the greedy token; the greedy token and the
+    /// first drafts.
+    pub fn mtp_prefill(&mut self, tokens: &[u32]) -> Result<(u32, Vec<u32>)> {
+        let k = self.runner.mtp_draft();
+        if k == 0 || tokens.is_empty() {
+            return Err(HerbertError::Backend(
+                "mtp_prefill: no MTP mounted, or no tokens".into(),
+            ));
+        }
+        self.room_for(tokens.len() + k + 1)?;
+        let batch = self.prefill_block().max(1);
+        let start = self.runner.pos();
+        let (n, mut s) = (tokens.len(), 0);
+        let mut first = 0;
+        let mut draft = 0;
+        while s < n {
+            let e = (s + batch).min(n);
+            let last = e == n;
+            {
+                let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
+                if last {
+                    self.runner.prefill_mounted(&weights, &tokens[s..e], None)?;
+                } else {
+                    self.runner
+                        .prefill_mounted_headless(&weights, &tokens[s..e])?;
+                }
+            }
+            if last {
+                first = self.argmax();
+            }
+            let mut next: Vec<u32> = tokens[s + 1..e].to_vec();
+            next.push(if last { first } else { tokens[e] });
+            draft = self.runner.mtp_run(&next, start + s, true)?;
+            s = e;
+        }
+        let mut drafts = vec![draft];
+        let rows = n - (n - 1) / batch * batch;
+        self.runner.mtp_streams_shift(rows - 1, 1);
+        for j in 1..k {
+            draft = self.runner.mtp_run(&[draft], start + n - 1 + j, false)?;
+            drafts.push(draft);
+        }
+        Ok((first, drafts))
+    }
+
+    /// Qwen4's MTP: greedy decoding verified by blocks, from `first` (the token the last call
+    /// chose, not fed yet) and its `drafts` ([`Self::mtp_prefill`]): `step(token, logits)` for
+    /// each token, as [`Self::generate`], until it returns `None` or `max_steps` tokens. A
+    /// block is the known tokens not yet in the state then the drafts; the drafts equal to the
+    /// model's greedy tokens are kept with the model's next one; on a rejection the state goes back
+    /// to before the block (the known tokens are fed again with the next block).
+    pub fn generate_mtp(
+        &mut self,
+        first: u32,
+        mut drafts: Vec<u32>,
+        max_steps: usize,
+        step: &mut dyn FnMut(u32, &[u16]) -> Result<Option<u32>>,
+    ) -> Result<crate::jit::MtpStats> {
+        let k = self.runner.mtp_draft();
+        let v = self.runner.mtp_width();
+        if k == 0 || drafts.len() != k {
+            return Err(HerbertError::Backend(
+                "generate_mtp: no MTP mounted, or not its drafts".into(),
+            ));
+        }
+        let mut st = crate::jit::MtpStats {
+            proposed: vec![0; k],
+            accepted: vec![0; k],
+            ..Default::default()
+        };
+        let mut known: Vec<u32> = vec![first];
+        let mut emitted = 0usize;
+        // `Knobs::mtp_adapt` (percent, 0 = off): when the drafts of the last 8 verifications were
+        // accepted less than that, 16 tokens verified without drafts (no state taken,
+        // nothing rolled back; the MTP still runs on each kept row, so its cache stays
+        // whole), then the drafts again. The tokens are the same either way (each verified).
+        let adapt = crate::jit::knobs::knobs().mtp_adapt;
+        let mut recent: std::collections::VecDeque<bool> = std::collections::VecDeque::new();
+        let mut rest = 0usize;
+        // `Knobs::mtp_inline` with `Knobs::mtp_probe` and the ordinary step known
+        // ([`Self::set_mtp_decode_step`]), as the server does: every `mtp_probe` tokens,
+        // the drafts stop when they are slower (2: the mean since the start, 3: two windows
+        // in a row, else the last window); the known tokens are then fed and
+        // [`Self::generate`] goes on.
+        let kn = crate::jit::knobs::knobs();
+        let inline = self
+            .mtp_decode_step
+            .filter(|_| kn.mtp_inline > 0 && kn.mtp_probe > 0);
+        let t_start = Instant::now();
+        let mut t_mark = t_start;
+        let mut mark = 0usize;
+        let mut next_check = kn.mtp_probe;
+        let mut slow = 0usize;
+        while emitted < max_steps {
+            let use_k = if rest > 0 { 0 } else { k };
+            // Too many known tokens for a block with the drafts: the earlier ones fed alone.
+            if known.len() + k > v {
+                let t = Instant::now();
+                let n = known.len() - 1;
+                self.runner.mtp_verify(&known[..n])?;
+                st.verify_s += t.elapsed().as_secs_f64();
+                known.drain(..n);
+                st.commits += 1;
+            }
+            let pos0 = self.runner.pos();
+            if pos0 + known.len() + k + 1 > self.reserved {
+                break;
+            }
+            if use_k > 0 {
+                let t = Instant::now();
+                self.runner.mtp_take()?;
+                st.copy_s += t.elapsed().as_secs_f64();
+            }
+            let mut rows = known.clone();
+            rows.extend_from_slice(&drafts[..use_k]);
+            let t = Instant::now();
+            let g = self.runner.mtp_verify(&rows)?.to_vec();
+            st.verify_s += t.elapsed().as_secs_f64();
+            st.cycles += 1;
+            let base = known.len() - 1;
+            for i in 0..base {
+                st.reverified += 1;
+                if g[i] != known[i + 1] {
+                    st.reverify_mismatch += 1;
+                }
+            }
+            let mut a = 0;
+            while a < use_k && drafts[a] == g[base + a] {
+                a += 1;
+            }
+            for i in 0..use_k.min(a + 1) {
+                st.proposed[i] += 1;
+                if i < a {
+                    st.accepted[i] += 1;
+                }
+            }
+            if adapt > 0 {
+                if use_k > 0 {
+                    recent.push_back(a > 0);
+                    if recent.len() > 8 {
+                        recent.pop_front();
+                    }
+                    if recent.len() == 8 && recent.iter().filter(|&&x| x).count() * 100 < adapt * 8
+                    {
+                        rest = 16;
+                        recent.clear();
+                        st.rests += 1;
+                    }
+                } else {
+                    rest -= 1;
+                }
+            }
+            let mut stop = false;
+            for i in 0..=a {
+                let token = if i < a { drafts[i] } else { g[base + a] };
+                emitted += 1;
+                if step(token, self.runner.mtp_verify_logits(base + i))?.is_none()
+                    || emitted >= max_steps
+                {
+                    stop = true;
+                    break;
+                }
+            }
+            if a < use_k {
+                let t = Instant::now();
+                self.runner.mtp_restore()?;
+                st.copy_s += t.elapsed().as_secs_f64();
+                st.rollbacks += 1;
+                known.extend_from_slice(&drafts[..a]);
+                known.push(g[base + a]);
+            } else {
+                known = vec![g[base + a]];
+            }
+            if stop {
+                break;
+            }
+            if let Some(t_dec) = inline {
+                if emitted >= next_check {
+                    let window = t_mark.elapsed().as_secs_f64() / (emitted - mark).max(1) as f64;
+                    let mean = t_start.elapsed().as_secs_f64() / emitted as f64;
+                    t_mark = Instant::now();
+                    mark = emitted;
+                    next_check = emitted + kn.mtp_probe;
+                    slow = if window > t_dec { slow + 1 } else { 0 };
+                    // `Knobs::mtp_min`: never before that many tokens.
+                    let off = emitted >= kn.mtp_min
+                        && match kn.mtp_inline {
+                            2 => mean > t_dec,
+                            3 => slow >= 2,
+                            _ => window > t_dec,
+                        };
+                    if off {
+                        st.inline_off = Some(emitted);
+                        let n = known.len() - 1;
+                        if n > 0 {
+                            let t = Instant::now();
+                            self.runner.mtp_verify(&known[..n])?;
+                            st.verify_s += t.elapsed().as_secs_f64();
+                            st.commits += 1;
+                        }
+                        self.generate(known[n], max_steps - emitted, step)?;
+                        break;
+                    }
+                }
+            }
+            // The MTP over the block's rows `base..=base + a` (the main streams of those rows),
+            // then chained.
+            let t = Instant::now();
+            let next: Vec<u32> = (0..=a)
+                .map(|i| if i < a { drafts[i] } else { g[base + a] })
+                .collect();
+            self.runner.mtp_streams_shift(base, a + 1);
+            let mut d = self.runner.mtp_run(&next, pos0 + base, false)?;
+            drafts.clear();
+            drafts.push(d);
+            if k > 1 {
+                self.runner.mtp_streams_shift(a, 1);
+            }
+            for j in 1..k {
+                d = self.runner.mtp_run(&[d], pos0 + base + a + j, false)?;
+                drafts.push(d);
+            }
+            st.mtp_s += t.elapsed().as_secs_f64();
+        }
+        Ok(st)
+    }
+
+    /// The MTP's K/V of the first `n` positions, copied out (the server's pins), and written back.
+    pub fn mtp_kv_save(&self, n: usize) -> Vec<u16> {
+        self.runner.mtp_kv_save(n)
+    }
+    pub fn mtp_kv_put(&mut self, n: usize, words: &[u16]) {
+        self.runner.mtp_kv_put(n, words)
+    }
+
+    /// Qwen4's MTP behind the server: [`Self::prefill_until`] (`stop` asked before each piece of
+    /// [`Self::stop_rows`] rows, counted from the call's first token, the same blocks), each
+    /// block of the prefill launched alone and the MTP layer run over its rows after it (its
+    /// K/V), as [`Self::mtp_prefill`]. The token after the call's last row is not known here
+    /// (the next call's first, or the token the server picks): that row's streams are kept
+    /// ([`Self::mtp_pending`]) and its MTP row runs at the start of the next call or generation.
+    /// The greedy token of the last row, `None` when `stop` said so.
+    pub fn prefill_until_mtp(
+        &mut self,
+        tokens: &[u32],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<u32>> {
+        if tokens.is_empty() {
+            return Err(HerbertError::Backend("prefill of zero tokens".to_string()));
+        }
+        if self.runner.mtp_draft() == 0 {
+            return self.prefill_until(tokens, stop);
+        }
+        self.mtp_pending_run(tokens[0])?;
+        let piece = self.stop_rows();
+        let batch = self.prefill_block().max(1);
+        let start = self.runner.pos();
+        let n = tokens.len();
+        let mut first = None;
+        for (i, p) in tokens.chunks(piece).enumerate() {
+            if stop() {
+                return Ok(None);
+            }
+            self.room_for(p.len())?;
+            let at = i * piece;
+            for (j, b) in p.chunks(batch).enumerate() {
+                let s = at + j * batch;
+                let e = s + b.len();
+                let last = e == n;
+                {
+                    let weights = Self::borrow_weights(&self.model, &self.layers, &self.mtp_layer);
+                    if last {
+                        self.runner.prefill_mounted(&weights, b, None)?;
+                    } else {
+                        self.runner.prefill_mounted_headless(&weights, b)?;
+                    }
+                }
+                if last {
+                    first = Some(self.argmax());
+                    let rows = e - s;
+                    let kept = self.runner.mtp_streams_row(rows - 1);
+                    if rows > 1 {
+                        self.runner.mtp_run(&tokens[s + 1..e], start + s, true)?;
+                    }
+                    self.mtp_pending = Some((start + n - 1, kept));
+                } else {
+                    self.runner.mtp_run(&tokens[s + 1..=e], start + s, true)?;
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    /// The MTP row of the row [`Self::prefill_until_mtp`] left waiting, with `next` the token fed
+    /// after it: its K/V written, its draft returned (`None` when no row waits at the current
+    /// position).
+    fn mtp_pending_run(&mut self, next: u32) -> Result<Option<u32>> {
+        match self.mtp_pending.take() {
+            Some((p, streams)) if p + 1 == self.runner.pos() => {
+                self.runner.mtp_streams_put(&streams);
+                self.runner.mtp_run(&[next], p, false).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The drafts after the MTP rows `from..from + next.len()` (the streams' rows `0..next.len()`,
+    /// `next` the tokens after them): the first from that call, the others chained.
+    fn mtp_chain(&mut self, next: &[u32], from: usize) -> Result<Vec<u32>> {
+        let k = self.runner.mtp_draft();
+        let mut d = self.runner.mtp_run(next, from, false)?;
+        let mut drafts = vec![d];
+        if k > 1 {
+            self.runner.mtp_streams_shift(next.len() - 1, 1);
+        }
+        for j in 1..k {
+            d = self
+                .runner
+                .mtp_run(&[d], from + next.len() - 1 + j, false)?;
+            drafts.push(d);
+        }
+        Ok(drafts)
+    }
+
+    /// Qwen4's MTP behind the server: [`Self::generate`]'s contract (`first` fed first;
+    /// `step(greedy, logits)` after each token fed returns the token to feed, or `None` to end;
+    /// at most `max_steps` calls; the tokens fed returned, the state then holding `first` and
+    /// every token `step` returned but the last), the tokens verified by blocks with
+    /// the MTP's drafts. A draft is kept when it is the token `step` returned for its row (whatever
+    /// `step` does with the logits: a constraint, a penalty), the token `step` returned
+    /// follows; a block with a rejected draft is rolled back and its kept tokens fed again with
+    /// the next one. At the end, the rows past the kept ones are rolled back and the
+    /// kept ones fed again; close to the reserved positions, the known tokens fed and
+    /// [`Self::generate`] goes on.
+    pub fn generate_mtp_steps(
+        &mut self,
+        first: u32,
+        max_steps: usize,
+        step: &mut dyn FnMut(u32, &[u16]) -> Result<Option<u32>>,
+    ) -> Result<(usize, crate::jit::MtpStats)> {
+        let k = self.runner.mtp_draft();
+        let v = self.runner.mtp_width();
+        let mut st = crate::jit::MtpStats {
+            proposed: vec![0; k],
+            accepted: vec![0; k],
+            ..Default::default()
+        };
+        let start = self.runner.pos();
+        let max_steps = max_steps.min(self.reserved.saturating_sub(start));
+        if k == 0 || max_steps == 0 || start + k + 2 > self.reserved {
+            self.mtp_pending = None;
+            return Ok((self.generate(first, max_steps, step)?, st));
+        }
+        let mut emitted = 0usize;
+        // The drafts after `first`: from the prompt's last row when it waits, else `first` verified
+        // alone.
+        let t = Instant::now();
+        let pending = self.mtp_pending_run(first)?;
+        let mut known = vec![first];
+        let mut drafts = match pending {
+            Some(d) => {
+                let mut ds = vec![d];
+                if k > 1 {
+                    let p = start - 1;
+                    for j in 1..k {
+                        let d = self.runner.mtp_run(&[*ds.last().unwrap()], p + j, false)?;
+                        ds.push(d);
+                    }
+                }
+                ds
+            }
+            None => {
+                st.mtp_s += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let g = self.runner.mtp_verify(&[first])?[0];
+                st.verify_s += t.elapsed().as_secs_f64();
+                st.commits += 1;
+                emitted += 1;
+                let Some(next) = step(g, self.runner.mtp_verify_logits(0))? else {
+                    return Ok((1, st));
+                };
+                if emitted >= max_steps {
+                    return Ok((1, st));
+                }
+                known = vec![next];
+                let t = Instant::now();
+                let ds = self.mtp_chain(&[next], start)?;
+                st.mtp_s += t.elapsed().as_secs_f64();
+                ds
+            }
+        };
+        if pending.is_some() {
+            st.mtp_s += t.elapsed().as_secs_f64();
+        }
+        while emitted < max_steps {
+            if known.len() + k > v {
+                let t = Instant::now();
+                let n = known.len() - 1;
+                self.runner.mtp_verify(&known[..n])?;
+                st.verify_s += t.elapsed().as_secs_f64();
+                known.drain(..n);
+                st.commits += 1;
+            }
+            let pos0 = self.runner.pos();
+            if pos0 + known.len() + k + 1 > self.reserved {
+                // No room for a block with its drafts: the known tokens but the last fed, then one
+                // at a time.
+                let n = known.len() - 1;
+                if n > 0 {
+                    self.runner.mtp_verify(&known[..n])?;
+                }
+                self.generate(known[n], max_steps - emitted, step)?;
+                return Ok((self.runner.pos() - start, st));
+            }
+            let t = Instant::now();
+            self.runner.mtp_take()?;
+            st.copy_s += t.elapsed().as_secs_f64();
+            let mut rows = known.clone();
+            rows.extend_from_slice(&drafts);
+            let t = Instant::now();
+            let g = self.runner.mtp_verify(&rows)?.to_vec();
+            st.verify_s += t.elapsed().as_secs_f64();
+            st.cycles += 1;
+            let base = known.len() - 1;
+            // Row by row: `step` on each row whose token is kept; a draft kept when it is the token
+            // `step` returned.
+            let mut a = 0;
+            let mut next = None;
+            for j in 0..=k {
+                emitted += 1;
+                let r = step(g[base + j], self.runner.mtp_verify_logits(base + j))?;
+                if j < k {
+                    st.proposed[j] += 1;
+                }
+                match r {
+                    Some(t) if emitted < max_steps => {
+                        if j < k && t == drafts[j] {
+                            st.accepted[j] += 1;
+                            a += 1;
+                        } else {
+                            next = Some(t);
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let Some(t) = next else {
+                // The end: the state holds the rows `0..=base + a`; the rows after them rolled
+                // back.
+                if a < k {
+                    let tc = Instant::now();
+                    self.runner.mtp_restore()?;
+                    st.copy_s += tc.elapsed().as_secs_f64();
+                    st.rollbacks += 1;
+                    let mut kept = known.clone();
+                    kept.extend_from_slice(&drafts[..a]);
+                    let tv = Instant::now();
+                    self.runner.mtp_verify(&kept)?;
+                    st.verify_s += tv.elapsed().as_secs_f64();
+                    st.commits += 1;
+                }
+                break;
+            };
+            if a < k {
+                let tc = Instant::now();
+                self.runner.mtp_restore()?;
+                st.copy_s += tc.elapsed().as_secs_f64();
+                st.rollbacks += 1;
+                known.extend_from_slice(&drafts[..a]);
+                known.push(t);
+            } else {
+                known = vec![t];
+            }
+            // The MTP over the block's rows `base..=base + a` (the main streams of those rows),
+            // then chained.
+            let tm = Instant::now();
+            let nx: Vec<u32> = (0..=a).map(|i| if i < a { drafts[i] } else { t }).collect();
+            self.runner.mtp_streams_shift(base, a + 1);
+            drafts = self.mtp_chain(&nx, pos0 + base)?;
+            st.mtp_s += tm.elapsed().as_secs_f64();
+        }
+        Ok((self.runner.pos() - start, st))
+    }
+
     pub fn prefill_block(&self) -> usize {
         self.runner.prefill_batch().unwrap_or(1)
     }
@@ -1367,8 +2042,17 @@ impl Engine {
 
     /// The bytes of [`Self::kv_save`]`(n)` read back: the state is then at `n`.
     pub fn kv_load(&mut self, n: usize, bytes: &[u8]) -> Result<()> {
+        self.mtp_pending = None;
         self.runner.reset();
         self.runner.kv_load(n, bytes)
+    }
+
+    /// The bytes of [`Self::kv_save`]`(n)` written over the first `n` positions of the live K/V,
+    /// the rest of the state left as it is (a [`Self::recurrence_restore`] follows on a
+    /// DeltaNet model).
+    pub fn kv_put(&mut self, n: usize, bytes: &[u8]) -> Result<()> {
+        self.mtp_pending = None;
+        self.runner.kv_put(n, bytes)
     }
 
     /// An empty [`Recurrence`]: the only allocation of one.
@@ -1383,6 +2067,7 @@ impl Engine {
 
     /// `r` back, with the K/V as it is: the position it stands for.
     pub fn recurrence_restore(&mut self, r: &Recurrence) -> Result<usize> {
+        self.mtp_pending = None;
         self.runner.recurrence_restore(r)
     }
 
@@ -1394,6 +2079,7 @@ impl Engine {
     /// The live K/V (`live` positions) and `lane` (`held` positions) exchanged: the bytes moved
     /// each way.
     pub fn lane_swap(&mut self, lane: &mut KvLane, live: usize, held: usize) -> Result<usize> {
+        self.mtp_pending = None;
         self.runner.lane_swap(lane, live, held)
     }
 

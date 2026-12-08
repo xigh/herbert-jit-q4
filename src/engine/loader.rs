@@ -101,6 +101,19 @@ pub fn load_bf16_model(model_dir: &Path, show_progress: bool) -> Result<(Config,
                 c.bytes += 2 * data.len();
                 *c.kinds.entry(Census::kind(name)).or_default() += 1;
             }
+            // Qwen4's QSA indexer: bf16 whatever `--int8` / `--q4` say
+            // (`schedule::lowering::projection_f32_bf16`).
+            if name.ends_with("indexer.index_qk_proj.weight")
+                && !crate::jit::knobs::knobs().qsa_quant
+            {
+                return PackedBf16R16Weight::pack_bf16(data, out_f, in_f);
+            }
+            // `Knobs::qwen4_inject_q4`: the 16 rows of an injection in the projections' int8 / Q4
+            // form, to be put after the mixer's `down` (`model::loader::take_hyper`).
+            if crate::jit::knobs::qwen4_inject_q4() && name.ends_with("block_inject_weight.weight")
+            {
+                return PackedBf16R16Weight::pack_int8_forced(data, out_f, in_f);
+            }
             PackedBf16R16Weight::pack_from_row_major_r16_only(data, out_f, in_f)
         },
         show_progress,

@@ -3,7 +3,7 @@ members = [".", "crates/a64", "crates/rv", "herbert-chat", "herbert-serve", "ben
 
 [package]
 name = "herbert-jit-q4"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Philippe Anel <philippe@dremml.com>"]
 license = "MIT"
@@ -29,6 +29,22 @@ path = "src/bin/herbert-jit-stream.rs"
 name = "herbert-jit-llama-serve"
 path = "src/bin/herbert-jit-llama-serve.rs"
 required-features = ["serve"]
+
+[[bin]]
+name = "herbert-jit-ids"
+path = "src/bin/herbert-jit-ids.rs"
+
+[[bin]]
+name = "herbert-jit-ppl"
+path = "src/bin/herbert-jit-ppl.rs"
+
+[[bin]]
+name = "herbert-qwen4-ngram8"
+path = "src/bin/herbert-qwen4-ngram8.rs"
+
+[[bin]]
+name = "herbert-qwen4-ngramq"
+path = "src/bin/herbert-qwen4-ngramq.rs"
 
 [features]
 # Back the packed weights with 2 MiB pages (Linux MAP_HUGETLB); falls back to

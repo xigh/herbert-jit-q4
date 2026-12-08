@@ -425,3 +425,193 @@ fn block_sv_groups_and_tiles_match_row_kernel() {
     }
     eprintln!("{cases} blocks equal to the row kernel");
 }
+
+/// The chained row kernel reading its K/V rows by index (`emit_sdpa_indexed`, Qwen4's sparse
+/// attention) against the same kernel on those rows copied one after the other: the same bits, at
+/// `head_dim` 256 (Qwen4), 128 and 72, QK row by row and by groups of 8 and 16, key counts neither
+/// multiples of 16 nor of the group.
+#[test]
+fn indexed_row_kernel_matches_gathered() {
+    if !crate::jit::gemm::is_supported() {
+        eprintln!("no AVX-512 BF16: skipped");
+        return;
+    }
+    use iced_x86::code_asm::*;
+    let mut seed = 31u64;
+    let cache_rows = 300usize;
+    for d in [256usize, 128, 72] {
+        let kc = guarded(cache_rows * d, 1.0, &mut seed);
+        let vc = guarded(cache_rows * d, 1.0, &mut seed);
+        let q = guarded(d, 1.0, &mut seed);
+        for g in [0u8, 8, 16] {
+            let spec = row_spec(d, SdpaForm::Chained, g);
+            if spec.check().is_err() {
+                continue;
+            }
+            for n in [1usize, 15, 37, 53, 211] {
+                // `n` increasing positions among the cache's rows.
+                let mut index: Vec<u32> = Vec::new();
+                let mut p = 0u32;
+                while index.len() < n {
+                    p += 1 + ((rng(&mut seed).abs() * 2.0) as u32);
+                    index.push(p % cache_rows as u32);
+                }
+                index.sort_unstable();
+                let mut k = Vec::with_capacity(n * d + GUARD);
+                let mut v = Vec::with_capacity(n * d + GUARD);
+                for &r in &index {
+                    k.extend_from_slice(&kc[r as usize * d..(r as usize + 1) * d]);
+                    v.extend_from_slice(&vc[r as usize * d..(r as usize + 1) * d]);
+                }
+                k.extend(std::iter::repeat_n(NAN, GUARD));
+                v.extend(std::iter::repeat_n(NAN, GUARD));
+                let scale = 1.0 / (d as f32).sqrt();
+                let want = run_row(spec, &q, &k, &v, n, scale);
+                // The indexed head behind `mov rax, index; jmp`.
+                let blob = crate::jit::arch::x86::emit_sdpa::emit_sdpa_indexed(&spec).unwrap();
+                let mut a = CodeAssembler::new(64).unwrap();
+                let mut head = a.create_label();
+                a.mov(rax, index.as_ptr() as u64).unwrap();
+                a.jmp(head).unwrap();
+                a.set_label(&mut head).unwrap();
+                a.db(&blob).unwrap();
+                let page = exec(&a.assemble(0).unwrap());
+                let mut scores = vec![f32::NAN; n.div_ceil(16) * 16 + 16];
+                let mut out = vec![SENTINEL; d + 32];
+                unsafe {
+                    let run: SdpaHeadFn = std::mem::transmute(page.as_ptr());
+                    run(
+                        q.as_ptr(),
+                        kc.as_ptr(),
+                        vc.as_ptr(),
+                        scores.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                        n as u64,
+                        scale,
+                        0.0,
+                    );
+                }
+                assert!(
+                    out[d..].iter().all(|&x| x == SENTINEL),
+                    "indexed d={d} g={g} n={n}: wrote beyond head_dim"
+                );
+                assert_eq!(&out[..d], &want[..], "indexed d={d} g={g} n={n}");
+            }
+        }
+    }
+}
+
+/// The grouped indexed head (`emit_sdpa_indexed_grouped`, `Knobs::qsa_group`: the query heads of
+/// one K/V head in one call, each selected row read once) against the indexed head called once per
+/// query head: the same bits, at `head_dim` 256 (Qwen4) and 128, QK groups of 8 and 16, 8 and 3
+/// heads, key counts around the group and chunk sizes.
+#[test]
+fn grouped_indexed_head_matches_one_head_at_a_time() {
+    if !crate::jit::gemm::is_supported() {
+        eprintln!("no AVX-512 BF16: skipped");
+        return;
+    }
+    use iced_x86::code_asm::*;
+    type GroupFn = unsafe extern "sysv64" fn(
+        *const u16,
+        *const u32,
+        *mut f32,
+        *mut u16,
+        u64,
+        *const u16,
+        f32,
+        f32,
+    );
+    let mut seed = 59u64;
+    let cache_rows = 700usize;
+    for d in [256usize, 128] {
+        let kc = guarded(cache_rows * d, 1.0, &mut seed);
+        let vc = guarded(cache_rows * d, 1.0, &mut seed);
+        for g in [8u8, 16] {
+            let spec = row_spec(d, SdpaForm::Chained, g);
+            if spec.check().is_err() {
+                continue;
+            }
+            let one = crate::jit::arch::x86::emit_sdpa::emit_sdpa_indexed(&spec).unwrap();
+            for heads in [8usize, 3] {
+                let q = guarded(heads * d, 1.0, &mut seed);
+                for n in [1usize, 7, 8, 15, 16, 17, 33, 37, 53, 211, 600] {
+                    let mut index: Vec<u32> = Vec::new();
+                    let mut p = 0u32;
+                    while index.len() < n {
+                        p += 1 + ((rng(&mut seed).abs() * 0.2) as u32);
+                        index.push(p % cache_rows as u32);
+                    }
+                    index.sort_unstable();
+                    let scale = 1.0 / (d as f32).sqrt();
+                    // One head at a time.
+                    let mut a = CodeAssembler::new(64).unwrap();
+                    let mut head = a.create_label();
+                    a.mov(rax, index.as_ptr() as u64).unwrap();
+                    a.jmp(head).unwrap();
+                    a.set_label(&mut head).unwrap();
+                    a.db(&one).unwrap();
+                    let page = exec(&a.assemble(0).unwrap());
+                    let mut want = vec![SENTINEL; heads * d + 32];
+                    for h in 0..heads {
+                        let mut scores = vec![f32::NAN; n.div_ceil(16) * 16 + 16];
+                        unsafe {
+                            let run: SdpaHeadFn = std::mem::transmute(page.as_ptr());
+                            run(
+                                q.as_ptr().add(h * d),
+                                kc.as_ptr(),
+                                vc.as_ptr(),
+                                scores.as_mut_ptr(),
+                                want.as_mut_ptr().add(h * d),
+                                n as u64,
+                                scale,
+                                0.0,
+                            );
+                        }
+                    }
+                    // The group.
+                    let s_stride = n.next_multiple_of(16) + 16;
+                    let blob = crate::jit::arch::x86::emit_sdpa::emit_sdpa_indexed_grouped(
+                        &spec,
+                        heads,
+                        d * 2,
+                        d * 2,
+                        s_stride,
+                    )
+                    .unwrap();
+                    let mut a = CodeAssembler::new(64).unwrap();
+                    let mut body = a.create_label();
+                    a.mov(rax, vc.as_ptr() as u64).unwrap();
+                    a.jmp(body).unwrap();
+                    a.set_label(&mut body).unwrap();
+                    a.db(&blob).unwrap();
+                    let page = exec(&a.assemble(0).unwrap());
+                    let mut got = vec![SENTINEL; heads * d + 32];
+                    let mut scores = vec![f32::NAN; heads * s_stride];
+                    unsafe {
+                        let run: GroupFn = std::mem::transmute(page.as_ptr());
+                        run(
+                            q.as_ptr(),
+                            index.as_ptr(),
+                            scores.as_mut_ptr(),
+                            got.as_mut_ptr(),
+                            n as u64,
+                            kc.as_ptr(),
+                            scale,
+                            0.0,
+                        );
+                    }
+                    assert!(
+                        got[heads * d..].iter().all(|&x| x == SENTINEL),
+                        "grouped d={d} g={g} heads={heads} n={n}: wrote beyond"
+                    );
+                    assert_eq!(
+                        &got[..heads * d],
+                        &want[..heads * d],
+                        "grouped d={d} g={g} heads={heads} n={n}"
+                    );
+                }
+            }
+        }
+    }
+}

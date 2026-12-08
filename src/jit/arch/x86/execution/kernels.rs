@@ -140,6 +140,95 @@ pub fn argmax_bf16() -> Result<GeneratedKernel, ExecutionError> {
     assemble(&mut a)
 }
 
+/// Emit one slice of a sliced argmax (`Knobs::argmax_tasks`, x86-64): `(logits, slots: *mut u64,
+/// vocab, task, slices)`; the slice `[task·c, min((task + 1)·c, vocab))`, `c = ceil(vocab /
+/// slices)`, scanned as [`argmax_bf16`] scans the whole (a later value wins only when strictly
+/// greater, NaN skipped), its maximum and the index of its first occurrence into `slots[task]` as
+/// `(f32 bits << 32) | index` (−inf and the slice's first index when nothing beats −inf).
+pub fn argmax_slices() -> Result<GeneratedKernel, ExecutionError> {
+    fn emit(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+        let mut next = a.create_label();
+        let mut keep = a.create_label();
+        let mut done = a.create_label();
+        // rsi = &slots[task]; r10 = chunk = ceil(vocab / slices); r9 = first, r11 = end.
+        a.lea(rsi, qword_ptr(rsi + rcx * 8))?;
+        a.mov(r11, rdx)?;
+        a.lea(rax, qword_ptr(rdx + r8 - 1))?;
+        a.xor(edx, edx)?;
+        a.div(r8)?;
+        a.mov(r10, rax)?;
+        a.imul_2(rax, rcx)?;
+        a.mov(r9, rax)?;
+        a.lea(rcx, qword_ptr(rax + r10))?;
+        a.cmp(rcx, r11)?;
+        a.cmovb(r11, rcx)?;
+        a.mov(eax, 0xff800000u32)?;
+        a.movd(xmm0, eax)?;
+        a.mov(r8, r9)?;
+        a.mov(rcx, r9)?;
+        a.cmp(rcx, r11)?;
+        a.jae(done)?;
+        a.set_label(&mut next)?;
+        a.movzx(eax, word_ptr(rdi + rcx * 2))?;
+        a.shl(eax, 16)?;
+        a.movd(xmm1, eax)?;
+        a.ucomiss(xmm1, xmm0)?;
+        a.jbe(keep)?;
+        a.movaps(xmm0, xmm1)?;
+        a.mov(r8, rcx)?;
+        a.set_label(&mut keep)?;
+        a.inc(rcx)?;
+        a.cmp(rcx, r11)?;
+        a.jb(next)?;
+        a.set_label(&mut done)?;
+        a.movd(eax, xmm0)?;
+        a.shl(rax, 32)?;
+        a.mov(r8d, r8d)?;
+        a.or(rax, r8)?;
+        a.mov(qword_ptr(rsi), rax)?;
+        a.ret()
+    }
+    let mut a = CodeAssembler::new(64).map_err(|e| ExecutionError(e.to_string()))?;
+    emit(&mut a).map_err(|e| ExecutionError(e.to_string()))?;
+    assemble(&mut a)
+}
+
+/// Emit the merge of a sliced argmax: `(slots: *const u64, argmax: *mut u32, slices)`; the slices
+/// in order, a later one winning only when its maximum is strictly greater: the index
+/// [`argmax_bf16`] would give (0 when nothing beats −inf).
+pub fn argmax_merge() -> Result<GeneratedKernel, ExecutionError> {
+    fn emit(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+        let mut next = a.create_label();
+        let mut keep = a.create_label();
+        let mut done = a.create_label();
+        a.mov(eax, 0xff800000u32)?;
+        a.movd(xmm0, eax)?;
+        a.xor(r8d, r8d)?;
+        a.xor(ecx, ecx)?;
+        a.test(rdx, rdx)?;
+        a.je(done)?;
+        a.set_label(&mut next)?;
+        a.mov(rax, qword_ptr(rdi + rcx * 8))?;
+        a.mov(r9, rax)?;
+        a.shr(rax, 32)?;
+        a.movd(xmm1, eax)?;
+        a.ucomiss(xmm1, xmm0)?;
+        a.jbe(keep)?;
+        a.movaps(xmm0, xmm1)?;
+        a.mov(r8d, r9d)?;
+        a.set_label(&mut keep)?;
+        a.inc(rcx)?;
+        a.cmp(rcx, rdx)?;
+        a.jb(next)?;
+        a.set_label(&mut done)?;
+        a.mov(dword_ptr(rsi), r8d)?;
+        a.ret()
+    }
+    let mut a = CodeAssembler::new(64).map_err(|e| ExecutionError(e.to_string()))?;
+    emit(&mut a).map_err(|e| ExecutionError(e.to_string()))?;
+    assemble(&mut a)
+}
+
 /// Emit the token embedding lookup: `(token: *const u32, table: *const u16, out: *mut u16, width:
 /// usize)`, the bf16 row of `width` elements of the table copied for the token.
 pub fn embedding() -> Result<GeneratedKernel, ExecutionError> {

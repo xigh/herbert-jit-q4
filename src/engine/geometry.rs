@@ -149,7 +149,62 @@ pub fn geometry(config: &Config, model: &Model) -> Result<Geometry> {
             lfm_scale: m.lfm_scale,
         }),
         deepstack_layers: config.qwen_vl.as_ref().map_or(0, |v| v.deepstack_layers),
+        qwen4: config.qwen4.as_ref().map(|q| crate::jit::Qwen4Shape {
+            hc: q.hc,
+            lowrank: q.lowrank,
+            ple_layers: q.ple_layers.len().min(4),
+            ple_ids: std::array::from_fn(|i| q.ple_layers.get(i).copied().unwrap_or(usize::MAX)),
+            ple_dim: q.ple_dim,
+            ple_taps: q.ple_conv,
+            ple_dilation: q.ngram,
+            dn_sigmoid: q.dn_gate_sigmoid,
+            qsa: crate::jit::QsaShape {
+                heads: q.idx_heads,
+                dim: q.idx_dim,
+                budget: q.budget,
+                compress: q.compress,
+            },
+        }),
     };
+    // Qwen4: what the kernels of the streams and of the PLE want (`schedule/qwen4.rs`).
+    if let Some(q) = &config.qwen4 {
+        if q.hc == 0
+            || q.hc > 16
+            || q.lowrank == 0
+            || !q.lowrank.is_multiple_of(16)
+            || q.ple_conv < 2
+            || q.ngram < 2
+            || !config.hidden_size.is_multiple_of(16 * q.hc)
+        {
+            deviations.note(None, &format!("qwen4_moe: hc_count {} (1..=16), hc_lowrank {} (a multiple of 16), ple_conv_kernel_size {}, ngram_size {}, hidden {} (a multiple of 16·hc)", q.hc, q.lowrank, q.ple_conv, q.ngram, config.hidden_size));
+        }
+        // The QSA indexer's kernels (`schedule/qwen4.rs`): one key head, a head of a multiple of 8
+        // whose compressed key fills whole rows of u16 per position, the RoPE on its first
+        // `rotary_ndims` dims.
+        if q.idx_kv_heads != 1
+            || q.idx_heads == 0
+            || q.idx_dim == 0
+            || !q.idx_dim.is_multiple_of(8)
+            || q.compress < 2
+            || !(2 * q.idx_dim).is_multiple_of(q.compress)
+            || q.budget % q.compress != 0
+            || config.rotary_ndims > q.idx_dim
+        {
+            deviations.note(None, &format!("qwen4_moe: QSA indexer of {} heads, {} key heads of {}, budget {}, groups of {} (one key head, a head of a multiple of 8, a budget of whole groups)", q.idx_heads, q.idx_kv_heads, q.idx_dim, q.budget, q.compress));
+        }
+        if q.ple_layers.len() > 4 {
+            deviations.note(
+                None,
+                &format!("qwen4_moe: {} PLE layers (at most 4)", q.ple_layers.len()),
+            );
+        }
+        if model.hc_mixer.is_none() || model.decoder_layers.iter().any(|d| d.qwen4.is_none()) {
+            deviations.note(
+                None,
+                "qwen4_moe: a mixer of the residual streams is missing",
+            );
+        }
+    }
     if !config.rotary_ndims.is_multiple_of(32) {
         deviations.note(
             None,

@@ -41,6 +41,6 @@ pub(crate) use crate::jit::emit_sdpa::{
     Pass, SdpaKernelSpec, SdpaPrefillSpec, SDPA_PREFILL_MAX_ROWS,
 };
 
-pub use x86::{emit_sdpa, emit_sdpa_prefill};
+pub use x86::{emit_sdpa, emit_sdpa_indexed, emit_sdpa_indexed_grouped, emit_sdpa_prefill};
 
 mod x86;

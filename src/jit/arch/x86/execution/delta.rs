@@ -717,11 +717,28 @@ pub(crate) fn normed_gate(
     kernel: Option<&crate::jit::gated_norm::CompiledGatedNorm>,
     fma: bool,
 ) -> Result<GeneratedKernel, ExecutionError> {
+    normed_gate_with(dim, kernel, fma, false)
+}
+
+/// [`normed_gate`] with the gate `σ(z)` when `sigmoid` (Qwen4): the scalar body only, the vector
+/// kernel being SiLU's.
+pub(crate) fn normed_gate_with(
+    dim: usize,
+    kernel: Option<&crate::jit::gated_norm::CompiledGatedNorm>,
+    fma: bool,
+    sigmoid: bool,
+) -> Result<GeneratedKernel, ExecutionError> {
     if dim == 0 || dim > i32::MAX as usize / 4 {
         return Err(ExecutionError("invalid DeltaNet gated norm width".into()));
     }
-    let kernel = kernel.filter(|k| k.dim() == dim);
-    let scalar = super::delta_scalar::gated_norm(dim, fma)?;
+    let kernel = kernel.filter(|k| k.dim() == dim && !sigmoid);
+    // Qwen4's σ gate on 8 lanes (`Knobs::qwen4_simd`, the same bits):
+    // `qwen4::gated_norm_sigmoid_simd`.
+    let scalar = if sigmoid && fma && crate::jit::knobs::qwen4_simd() && dim.is_multiple_of(8) {
+        super::qwen4::gated_norm_sigmoid_simd(dim)?
+    } else {
+        super::delta_scalar::gated_norm_with(dim, fma, sigmoid)?
+    };
     let mut a = CodeAssembler::new(64).map_err(err)?;
     let mut vector_entry = a.create_label();
     let mut scalar_entry = a.create_label();

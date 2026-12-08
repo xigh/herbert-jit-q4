@@ -18,7 +18,7 @@ git clone https://github.com/xigh/herbert-jit-q4 && cd herbert-jit-q4
 cargo build --release --locked --features serve
 ```
 
-The binaries are in `target/release/`: `herbert-jit-llama-serve` (the server), `herbert-jit-chat` (a command-line chat) and `herbert-jit-stream` (x86-64 Linux: the memory bandwidth, STREAM's kernels emitted). None downloads anything (no TLS in the build), and no C code is compiled. Rust still links through the system's toolchain, which rustup does not install: on a bare Linux, `cargo build` stops on ``linker `cc` not found`` until it is there (`build-essential` on Debian and Ubuntu, `gcc` elsewhere); on macOS the command line tools (`xcode-select --install`); on Windows, Visual Studio's Build Tools ("Desktop development with C++").
+The binaries are in `target/release/`: `herbert-jit-llama-serve` (the server), `herbert-jit-chat` (a command-line chat), `herbert-jit-stream` (x86-64 Linux: the memory bandwidth, STREAM's kernels emitted), `herbert-qwen4-ngramq` and `herbert-qwen4-ngram8` (Qwen4's n-gram table converted once, [below](#qwen4-35b-a3b)), `herbert-jit-ids` and `herbert-jit-ppl` (greedy top-5 for given token ids, and perplexity, to compare with a reference). None downloads anything (no TLS in the build), and no C code is compiled. Rust still links through the system's toolchain, which rustup does not install: on a bare Linux, `cargo build` stops on ``linker `cc` not found`` until it is there (`build-essential` on Debian and Ubuntu, `gcc` elsewhere); on macOS the command line tools (`xcode-select --install`); on Windows, Visual Studio's Build Tools ("Desktop development with C++").
 
 Download a model with Hugging Face's own tool, `hf` (the `huggingface_hub` package), into its standard cache (`~/.cache/huggingface/hub`, or `$HF_HOME/hub`, or `$HF_HUB_CACHE`). Install it in a Python environment of its own, either with Python's `venv`:
 
@@ -103,6 +103,47 @@ Each request goes to the model that serves its route; [Several models in one pro
 
 Useful options: `--q4` (4-bit weights; without it the weights stay bf16), `--threads N` (default: the physical cores, or the performance cores), `--ctx N` (context, default 32768), `--port N`, `--alias NAME`, `--model M` (once per model, above), `--api-key-file F` (to face a network: every route but `/health` then asks `Authorization: Bearer <key>`, the key being F's first line, F readable by its owner only), `--repetition off|on|NGRAM,WINDOW,SHARE[,DIGITS]` (an answer that loops is stopped with `finish_reason` `repetition`; on by default, `12,768,0.55`), `--image-tokens N` (the soft tokens of an image: 70, 140, 280, 560 or 1120 for Gemma 4, 280 without the option). The header of `src/bin/herbert-jit-llama-serve.rs` lists them all.
 
+## Qwen4-35B-A3B
+
+Version 0.2.0 adds Qwen4-35B-A3B (`qwen4_moe`, `Qwen/Qwen4-35B-A3B` on Hugging Face) to the engine, on x86-64 only: AArch64 and RISC-V refuse the model at load ("this target has no Qwen4 kernels"). Its Qwen4 code is the one measured in the article [One level down #008](https://philippe-anel.fr/en/blog/2026/12/08/on-descend-8-qwen4-cpu/) on philippe-anel.fr; this tree merges it with what was added here after 0.1.0 (see [Known limits](#known-limits)).
+
+What the engine runs, every kernel emitted at run time like the rest:
+
+- **The four residual streams and their mixers**: where another model norms its one residual, each Qwen4 layer reads its four streams through a gated mixer (a norm per stream, low-rank projections, a gate per stream) and adds its output back into every stream through a gated injection; norms, mixes and injections are emitted kernels, fused with the projections around them where the bits stay the same (`src/jit/schedule/qwen4.rs`, `src/jit/arch/x86/execution/qwen4.rs`).
+- **The PLE's n-gram table**: the table is 41 GB of bf16 in the checkpoint; `herbert-qwen4-ngramq` converts it once to 4-bit codes with a scale per block of 32 (`q4b32`, 11.5 GB), `herbert-qwen4-ngram8` to int8 with a scale per row. With a converted table, emitted kernels hash each token's n-grams, read their rows straight from the mapped file and dequantize them at the start of every block, the token history kept in a buffer they advance: no host code runs between two blocks. The bf16 shards of the checkpoint, used when no converted table is found, are still read on the host.
+- **The QSA indexer**: beyond 2 051 positions, each layer's sparse attention selects the K/V rows it reads; the indexer projection and the attention over the selected rows are emitted kernels (`src/jit/arch/x86/execution/qsa.rs`), the selected rows read in place in the cache, the query heads of one K/V head in one call.
+- **MTP**: the checkpoint's multi-token prediction layer drafts tokens that the model then verifies in one block of rows; the output is the same as without it. **Adaptive MTP**: the server times the drafts against the ordinary decode step while it answers and stops them when they are slower on average, never before the 64th token of an answer (`--tune mtp.min=N`).
+- **Q4 scales on 16 bits**: under `--q4`, the scale of each group of 32 weights is stored on 16 bits when that is exact for the whole matrix (288 bytes instead of 320 for a group of 16 rows × 32 weights), and widened to the same f32 when it is read: the same bits, less memory to read at each token. On by default; `--tune q4.scale16=0` keeps f32 scales.
+
+Convert the n-gram table once, into the model's directory, where the engine finds it on its own:
+
+```sh
+hf download Qwen/Qwen4-35B-A3B --local-dir ~/models/Qwen4-35B-A3B
+MODEL=~/models/Qwen4-35B-A3B
+target/release/herbert-qwen4-ngramq "$MODEL" --codec q4b32 --out "$MODEL/ngram_q4b32.bin"
+```
+
+Then start the server, with the MTP on:
+
+```sh
+target/release/herbert-jit-llama-serve "$MODEL" --q4 --ctx 8192 --tune mtp.draft=1,mtp.vocab=32768
+```
+
+The options that matter for this model, with their defaults:
+
+- `--tune ple.ngram=auto|bf16|int8|PATH`: where the n-gram rows come from. `auto` (the default) takes `ngram_q4b32.bin`, else `ngram_int8.bin`, from the model's directory, the first one written from this checkpoint, else the bf16 shards; the load says which.
+- `--tune ple.read=mmap|pread|ram`: how a converted n-gram table is read. `mmap` (the default): the emitted kernels read the mapped file. `pread`: the host reads the rows with `pread`. `ram`: the whole table copied at load into anonymous memory when it fits with a margin (the mapping otherwise, and the load says so). Measured on a Ryzen 9 9900X: the three within 1 % of each other with the table in the page cache; with the table evicted, `mmap` decodes 23 % faster than `pread`; `ram` adds the table's size to the process's memory.
+- `--tune mtp.draft=N`: drafts of the MTP layer per verification; 0 by default (the layer is not even loaded). `mtp.vocab=N` draws the draft among the first N tokens of the vocabulary (0: all of it), which makes each draft cheaper without changing the output.
+- `--tune mtp.min=N` (default 64), `mtp.probe=N` (default 32), `mtp.inline=M` (default 2: stop the drafts when their mean since the start is slower than the ordinary step; 0 turns the adaptation off), `mtp.max_temp=T` (no ceiling by default: the drafts are also used for sampled requests, a draft kept only when the sampler draws it).
+- `--tune q4.scale16=0|1|2` (default 1), `--tune qsa.quant=0|1` (default 1: the indexer projection in the form of `--q4`, which changes the bits beyond 2 051 positions; 0 keeps it in bf16), `--tune qsa.indexed=0|1` and `qsa.group=0|1` (default 1, the same bits either way).
+- `--prefill-pass N`: rows per prefill block; unless given, 2 048 for Qwen4 and 4 096 for Qwen3.5/3.6 mixtures of experts (`qwen3_5_moe`) since 0.2.0, 256 for the other models (1 024 for Gemma 4 26B-A4B).
+- `--decode-workers N`: 8 by default on x86-64, for every model (the prefill keeps every thread).
+- `--pins N` (default 4, Qwen models): the stable prefixes of the requests (tools and system prompt) kept with their K/V and recurrent states, apart from the conversations.
+
+Measured on a Ryzen 9 9900X (12 threads, `--q4 --ctx 16384`, table `q4b32`, the defaults, without the MTP, 7 December 2026): 20.04 tokens/s of decode after a 1 184-token prompt with `ple.read=pread`, 23.5 GB resident; with the default `ple.read=mmap`, 20.05 tokens/s, and the table pages the process touched also count in its resident memory (about 2 GB more), the same physical memory as the page cache holds. The `q4b32` table gives the perplexity of the int8 one (7.0534 against 7.0526). The article has the other measurements, the method and the machines.
+
+Also in this version, for every model: `reasoning_effort` is passed to the chat template (Qwen4's template reads it), and `think_temperature`, `think_top_p`, `think_top_k`, `think_min_p` set a sampling of their own for the thinking; `return_progress: true` on a streamed request sends llama-server's `prompt_progress` events during the prefill; the sampler's seed is mixed (splitmix64), so two neighbouring seeds no longer draw the same sample; `herbert-jit-ids` (greedy top-5 for given token ids, to compare with a reference) and `herbert-jit-ppl` (perplexity over a raw text, as `llama-perplexity` scores it) are built with the rest.
+
 ## Several models in one process
 
 `herbert-jit-llama-serve` takes `--model M` several times and serves the models from one process, on one port: the three of a RAG instead of three servers. M is what the model of the one-model form is (a directory, or `org/name[@revision]` of Hugging Face already in the cache), or `NAME=M` to choose the name the API reports; a model given without `--model`, when there is one, is the first, and `--alias` names the first. The models load one after the other in the order given, each on a thread of its own.
@@ -163,6 +204,7 @@ From the safetensors of Hugging Face (`config.json`, tokenizer, weights), in bf1
 - **Gemma 4**: E2B, E4B, 12B, 26B-A4B (mixture of experts), including the QAT `-unquantized` checkpoints; images (vision tower) and, for E2B and E4B, audio (`input_audio`).
 - **Qwen3.5 and Qwen3.6** (`qwen3_5`, `qwen3_5_moe`: 0.8B to 9B, 35B-A3B), with their vision tower; **Qwen3-VL** mixture of experts (`qwen3_vl_moe`); Qwen3, Qwen3 MoE and Qwen2.5 text models.
 - **LiquidAI LFM2 and LFM2.5** (`lfm2`, `lfm2_moe`: LFM2-8B-A1B, LFM2-24B-A2B), **LFM3** (`lfm3`, LFM3-1.7B) and LFM3-VL (images).
+- **Qwen4-35B-A3B** (`qwen4_moe`), x86-64 only, since 0.2.0: see [Qwen4-35B-A3B](#qwen4-35b-a3b).
 - **Encoders**, on `/v1/embeddings` and `/v1/rerank`: EmbeddingGemma 2 (text and images), BAAI/bge-m3, BAAI/bge-reranker-v2-m3 (XLM-RoBERTa), Qwen3 Embedding and Reranker.
 
 Added since 0.1.0, with what was run of each (the Mac Studio M3 Ultra is the only machine this code ran on in this tree; on x86-64 it is compiled, not run):
@@ -197,6 +239,8 @@ then, once it answers `/health`:
 WORDS=78 SUFFIX='' python3 bench/throughput/throughput.py http://127.0.0.1:8000 herbert-g8 res.json
 ```
 
+Version 0.2.0 changed two defaults that this line depends on. The prefill block now depends on the model's architecture, on every target: 4 096 rows for Qwen3.5/3.6 MoE (`qwen3_5_moe`, so Qwen3.6-35B-A3B), 2 048 for Qwen4, 256 as before for the others; the sweep that chose these sizes was measured on a Ryzen 9 9900X. For Qwen4 the projections also run in bands of 64 rows (`--tune gemm.band=0` turns it off): the same bits, +4 % of prefill on the same machine. On x86-64 only, the decode takes 8 workers instead of the whole pool. Add `--prefill-pass 256 --decode-workers 12` to the server's command to start it with the defaults of 0.1.0.
+
 It prints three repetitions with `prompt_per_second` (prefill) and `predicted_per_second` (decode). `bench/README.md` gives the whole protocol (six arms, one server at a time, nothing else running), the quality measurements (KL against transformers bf16) and the raw results.
 
 ## Environment variables
@@ -221,13 +265,13 @@ None is needed. `HERBERT_THREADS=N` sets the default worker count (`--threads` w
 - Gemma 4 E2B prefills slower than llama.cpp; on macOS the decode drops at long context.
 - Gemma 4 31B: its configuration is read and its template checked, but it has not been run on this engine.
 - On Qwen3.6 in `Q4_0`, ik_llama.cpp decodes 2.7 to 8.7 % faster, and prefills long prompts faster: on the Ryzen 9 9900X at 6 125 tokens, +17 % without `-rtr` and +28 % with it; herbert is ahead on short prompts (`bench/results/2026-11-14-replays-grid8/`, medians of three).
-- Sampling seeds can draw the same sample twice.
 - Gemma 4 26B-A4B in bf16 is at a KL of 0.10 from transformers bf16, against a bf16/f32 floor of 0.08; herbert against f32 is not measured.
 - A "thought" marker after a tool call was seen once on another engine that shares `herbert-chat`; not checked on this one.
 - macOS: a LaunchAgent cannot read a model on an external volume (it stays stuck at load, most likely the privacy permission of launchd on removable volumes); keep the model on the internal disk (`HF_HOME`).
 - The Windows service was tested on Windows 11 x86-64 only.
 - Since 0.1.0 the code that came after it (several models in one process, the additions listed under "Supported models", `--repetition`, `--api-key-file`) ran on one machine only, a Mac Studio M3 Ultra under macOS. On x86-64 (Linux and Windows) and on RISC-V it is compiled (`cargo check`), not run: the x86-64 attention kernels changed (every partial tile of a prefill now goes through a block kernel), and no x86-64 number of `bench/` was measured again.
 - Several models in one process: see the limits of that section.
+- Qwen4-35B-A3B runs on x86-64 only, and was measured on CPUs with AVX-512 (Zen 4, Zen 5) only. The code of 0.2.0 is the measured Qwen4 code merged with what was added to this repository after 0.1.0 (Apertus v1.1, Falcon3, the exact int8 product on AVX2 without VNNI); the merged tree was compiled (`cargo check`, x86-64 Linux and Windows, AArch64 macOS, RISC-V), not run.
 
 ## License
 

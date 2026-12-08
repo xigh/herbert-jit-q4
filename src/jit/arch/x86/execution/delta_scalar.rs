@@ -221,8 +221,13 @@ pub(crate) fn convolution_with(
 }
 
 /// `(out, z, weight, bf16_out, 1, tables, eps)` for one V-head row.
-/// Keeps the literal left-to-right RMS sum, then SiLU, then RNE narrowing.
-pub(crate) fn gated_norm(dim: usize, fma: bool) -> Result<GeneratedKernel, ExecutionError> {
+/// Keeps the literal left-to-right RMS sum, then SiLU (with `sigmoid`, `σ(z)` in its place: Qwen4's
+/// `output_gate_type` `sigmoid`), then RNE narrowing.
+pub(crate) fn gated_norm_with(
+    dim: usize,
+    fma: bool,
+    sigmoid: bool,
+) -> Result<GeneratedKernel, ExecutionError> {
     if dim == 0 || dim > i32::MAX as usize / 4 {
         return Err(ExecutionError("invalid DeltaNet gated norm width".into()));
     }
@@ -270,7 +275,9 @@ pub(crate) fn gated_norm(dim: usize, fma: bool) -> Result<GeneratedKernel, Execu
         a.mov(eax, 1f32.to_bits())?;
         a.movd(xmm1, eax)?;
         a.addss(xmm0, xmm1)?;
-        a.movd(xmm1, dword_ptr(rsp + 4))?;
+        if !sigmoid {
+            a.movd(xmm1, dword_ptr(rsp + 4))?;
+        }
         a.divss(xmm1, xmm0)?;
         a.movd(xmm0, dword_ptr(rbx + r15 * 4))?;
         a.mulss(xmm0, dword_ptr(rsp))?;

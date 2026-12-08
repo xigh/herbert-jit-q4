@@ -24,5 +24,8 @@ pub mod kv;
 pub(crate) mod math;
 /// The mixture-of-experts kernels (Gemma 4 26B-A4B, Qwen MoE, LFM2 MoE).
 pub mod moe;
+pub(crate) mod ngram;
+pub(crate) mod qsa;
+pub(crate) mod qwen4;
 pub(crate) mod short_conv;
 pub(crate) mod transforms;

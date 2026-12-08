@@ -514,6 +514,7 @@ pub(super) fn emit_qk_group_decode(
     asm: &mut CodeAssembler,
     spec: &SdpaKernelSpec,
     r: &QkGroupRegs,
+    ix: bool,
 ) -> std::result::Result<(), IcedError> {
     let n32 = spec.shape.vecs().div_ceil(2);
     let row_bytes = spec.shape.kv_row_bytes() as i32;
@@ -534,7 +535,7 @@ pub(super) fn emit_qk_group_decode(
     set_qk_mask(asm, g)?;
     let mut loop_top = asm.create_label();
     asm.set_label(&mut loop_top)?;
-    if spec.pf_dist > 0 {
+    if spec.pf_dist > 0 && !ix {
         for m in 0..g as i32 {
             asm.prefetcht0(byte_ptr(
                 rsi + row_bytes * (g as i32 * spec.pf_dist as i32 + m),
@@ -546,6 +547,12 @@ pub(super) fn emit_qk_group_decode(
     }
     for (m, a) in r.acc.iter().enumerate() {
         let j = qk_position(m, g) as i32;
+        // Indexed (`ix`): `rsi` walks the u32 positions, `r9` the head's first row of K.
+        if ix {
+            asm.mov(eax, dword_ptr(rsi + j * 4))?;
+            asm.imul_3(rax, rax, row_bytes)?;
+            asm.add(rax, r9)?;
+        }
         for c in 0..n32 {
             dot_bf16_block(
                 asm,
@@ -553,14 +560,25 @@ pub(super) fn emit_qk_group_decode(
                 c,
                 a.idx(),
                 r.q[c].idx(),
-                zmmword_ptr(rsi + j * row_bytes + (c * 64) as i32),
+                if ix {
+                    zmmword_ptr(rax + (c * 64) as i32)
+                } else {
+                    zmmword_ptr(rsi + j * row_bytes + (c * 64) as i32)
+                },
             )?;
         }
     }
     let s = qk_reduce(asm, &r.acc, r.tmp)?;
     asm.vmulps(ZMM[s], ZMM[s], ZMM[r.scale.idx()])?;
     store_scores(asm, g, s, zmmword_ptr(rdx))?;
-    asm.add(rsi, row_bytes * g as i32)?;
+    asm.add(
+        rsi,
+        if ix {
+            4 * g as i32
+        } else {
+            row_bytes * g as i32
+        },
+    )?;
     asm.add(rdx, 4 * g as i32)?;
     asm.dec(r11)?;
     asm.jnz(loop_top)?;
@@ -600,9 +618,10 @@ pub(super) fn emit_qk_pass(
     spec: &SdpaKernelSpec,
     f: &mut RegFile,
     stashed: Option<QkRegs>,
+    ix: bool,
 ) -> std::result::Result<(), EmitErr> {
     if let Some(qk) = stashed {
-        emit_qk(asm, spec, &qk)?;
+        emit_qk(asm, spec, &qk, ix)?;
         qk.free(f);
         return Ok(());
     }
@@ -617,7 +636,7 @@ pub(super) fn emit_qk_pass(
     let mut no_group = asm.create_label();
     asm.test(r11, r11)?;
     asm.jz(no_group)?;
-    emit_qk_group_decode(asm, spec, &regs)?;
+    emit_qk_group_decode(asm, spec, &regs, ix)?;
     asm.set_label(&mut no_group)?;
     regs.free(f);
     // `rsi` and `rdx` have been advanced by the group loop; `rcx` holds
@@ -625,7 +644,7 @@ pub(super) fn emit_qk_pass(
     // `r10` still holds `n`, from which it derives the padding `-inf`.
     let qk = QkRegs::alloc(f, spec, 1)?;
     asm.vmovss(XMM[qk.scale.x()], dword_ptr(rsp + QK_SCALE))?;
-    emit_qk(asm, spec, &qk)?;
+    emit_qk(asm, spec, &qk, ix)?;
     qk.free(f);
     Ok(())
 }

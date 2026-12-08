@@ -289,7 +289,10 @@ impl Template {
             t.bos = bos;
             return Ok(t);
         }
-        let source = match std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+        let source = match std::fs::read_to_string(crate::family::model_file(
+            model_dir,
+            "chat_template.jinja",
+        )) {
             Ok(s) => s,
             Err(_) => {
                 let cfg: Value = serde_json::from_slice(&std::fs::read(
@@ -379,10 +382,11 @@ impl Template {
         });
         // LFM's and SmolLM3's templates mark the assistant's text with `{% generation %}`
         // (transformers' extension for training masks), which writes nothing and which
-        // minijinja does not know: the tags are taken out.
+        // minijinja does not know: the tags are taken out. Qwen4's compat template has them
+        // too.
         let source = if matches!(
             family,
-            Family::Lfm2 | Family::Lfm3 | Family::Smol | Family::Chatml
+            Family::Lfm2 | Family::Lfm3 | Family::Smol | Family::Chatml | Family::Qwen
         ) {
             strip_generation_tags(&source)
         } else {
@@ -413,6 +417,38 @@ impl Template {
         enable_thinking: bool,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        self.render_kwargs(
+            messages,
+            tools,
+            &serde_json::json!({ "enable_thinking": enable_thinking }),
+            add_generation_prompt,
+        )
+    }
+
+    /// [`Template::render`] with the request's `chat_template_kwargs` as they are
+    /// (`enable_thinking`, Qwen4's `reasoning_effort` and `preserve_thinking`…), merged into
+    /// the template's context: the keys the server sets (`messages`, `tools`,
+    /// `add_generation_prompt`, `bos_token`, `eos_token`) win. `enable_thinking` comes from
+    /// `kwargs` only: a template that does not see it takes its own default (Qwen4's: from
+    /// `reasoning_effort`).
+    pub fn render_kwargs(
+        &self,
+        messages: &Value,
+        tools: Option<&Value>,
+        kwargs: &Value,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
+        let mut extra = kwargs.as_object().cloned().unwrap_or_default();
+        for k in [
+            "messages",
+            "tools",
+            "add_generation_prompt",
+            "bos_token",
+            "eos_token",
+        ] {
+            extra.remove(k);
+        }
+        let extra = JValue::from_serialize(&Value::Object(extra));
         let mut messages = messages.clone();
         if let Some(list) = messages.as_array_mut() {
             for m in list {
@@ -451,13 +487,14 @@ impl Template {
                 bos_token => "<bos>",
                 eos_token => "<eos>",
                 add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
+                ..extra.clone()
             },
             Family::Granite => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
                 tools => tools.map(JValue::from_serialize),
                 add_generation_prompt => add_generation_prompt,
                 controls => JValue::from_serialize(serde_json::json!({})),
+                ..extra.clone()
             },
             Family::Mistral => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
@@ -465,12 +502,13 @@ impl Template {
                 bos_token => "<s>",
                 eos_token => "</s>",
                 add_generation_prompt => add_generation_prompt,
+                ..extra.clone()
             },
             Family::Smol => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
                 tools => tools.map(JValue::from_serialize),
                 add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
+                ..extra.clone()
             },
             Family::Lfm2 | Family::Lfm3 => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
@@ -478,14 +516,14 @@ impl Template {
                 bos_token => "<|startoftext|>",
                 eos_token => "<|im_end|>",
                 add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
+                ..extra.clone()
             },
             Family::Apertus | Family::Chatml => minijinja::context! {
                 messages => JValue::from_serialize(&messages),
                 tools => tools.map(JValue::from_serialize),
                 bos_token => self.bos.as_str(),
                 add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
+                ..extra.clone()
             },
             // Falcon3's template closes the assistant's turns with `eos_token`.
             Family::Falcon => minijinja::context! {
@@ -498,7 +536,7 @@ impl Template {
                 messages => JValue::from_serialize(&messages),
                 tools => tools.map(JValue::from_serialize),
                 add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
+                ..extra.clone()
             },
         };
         let t = self
@@ -514,6 +552,111 @@ impl Template {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Qwen4's compat template (`HERBERT_QWEN4_DIR`: the checkpoint's directory, its
+    /// `tokenizer-compat/`), skipped without it: the text of the reference tokenizer's
+    /// `apply_chat_template` (`encoding_qwen4.py`), thinking off and on.
+    #[test]
+    fn qwen4_renders_the_reference_prompt() {
+        let Some(dir) = std::env::var_os("HERBERT_QWEN4_DIR") else {
+            return;
+        };
+        let t = Template::load(std::path::Path::new(&dir), Family::Qwen).unwrap();
+        let m = json!([{"role": "user", "content": "Quelle est la capitale du Portugal ?"}]);
+        assert_eq!(
+            t.render(&m, None, false, true).unwrap(),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nQuelle est la capitale du Portugal ?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(
+            t.render(&m, None, true, true).unwrap(),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nQuelle est la capitale du Portugal ?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        // `render_kwargs`: the efforts, `preserve_thinking`, the conflict.
+        for e in ["low", "xhigh"] {
+            let p = t
+                .render_kwargs(&m, None, &json!({"reasoning_effort": e}), true)
+                .unwrap();
+            assert!(
+                p.starts_with(&format!(
+                    "<|im_start|>system\nReasoning effort is set to {e}.<|im_end|>"
+                )) && p.ends_with("assistant\n<think>"),
+                "{p}"
+            );
+        }
+        let off = t
+            .render_kwargs(&m, None, &json!({"reasoning_effort": "off"}), true)
+            .unwrap();
+        assert_eq!(off, t.render(&m, None, false, true).unwrap());
+        assert!(t
+            .render_kwargs(
+                &m,
+                None,
+                &json!({"enable_thinking": true, "reasoning_effort": "off"}),
+                true
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting thinking settings"));
+        // The fixed keys win over the kwargs.
+        assert_eq!(
+            t.render_kwargs(
+                &m,
+                None,
+                &json!({"enable_thinking": true, "add_generation_prompt": false, "messages": []}),
+                true
+            )
+            .unwrap(),
+            t.render(&m, None, true, true).unwrap()
+        );
+        let turns = json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b", "reasoning_content": "PENSEE-ANCIENNE"},
+            {"role": "user", "content": "c"},
+        ]);
+        assert!(t
+            .render_kwargs(&turns, None, &json!({"enable_thinking": true}), true)
+            .unwrap()
+            .contains("PENSEE-ANCIENNE"));
+        let p = t
+            .render_kwargs(
+                &turns,
+                None,
+                &json!({"enable_thinking": true, "preserve_thinking": false}),
+                true,
+            )
+            .unwrap();
+        assert!(!p.contains("PENSEE-ANCIENNE"), "{p}");
+        eprintln!("qwen4_renders_the_reference_prompt: ran on {dir:?}");
+    }
+
+    /// Qwen3.6's template (`HERBERT_QWEN36_DIR`), skipped without it: `preserve_thinking: true`
+    /// keeps the thinking of an earlier turn, which it drops by default.
+    #[test]
+    fn qwen36_preserve_thinking() {
+        let Some(dir) = std::env::var_os("HERBERT_QWEN36_DIR") else {
+            return;
+        };
+        let t = Template::load(std::path::Path::new(&dir), Family::Qwen).unwrap();
+        let turns = json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b", "reasoning_content": "PENSEE-ANCIENNE"},
+            {"role": "user", "content": "c"},
+        ]);
+        assert!(!t
+            .render(&turns, None, true, true)
+            .unwrap()
+            .contains("PENSEE-ANCIENNE"));
+        assert!(t
+            .render_kwargs(
+                &turns,
+                None,
+                &json!({"enable_thinking": true, "preserve_thinking": true}),
+                true
+            )
+            .unwrap()
+            .contains("PENSEE-ANCIENNE"));
+        eprintln!("qwen36_preserve_thinking: ran on {dir:?}");
+    }
 
     #[test]
     fn json_as_python_writes_it() {

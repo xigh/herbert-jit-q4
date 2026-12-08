@@ -232,6 +232,52 @@ fn expand_media(
     Ok((out, spans))
 }
 
+/// A pin of the engine ([`Backend::pin`]): the tokens of the stable prefix it holds (empty: free),
+/// when it last served.
+#[derive(Default)]
+struct PinState {
+    tokens: Vec<u32>,
+    used: u64,
+}
+
+/// The pin a request of tokens `ids` starts from: the longest one `ids` extends (a token at least
+/// left to feed), when it gives more than `have` (what the live state or a snapshot gives).
+fn pin_to_take(pins: &[PinState], ids: &[u32], have: usize) -> Option<usize> {
+    let fits = |t: &[u32]| !t.is_empty() && t.len() < ids.len() && ids.starts_with(t);
+    pins.iter()
+        .enumerate()
+        .filter(|(_, p)| fits(&p.tokens) && p.tokens.len() > have)
+        .max_by_key(|(_, p)| p.tokens.len())
+        .map(|(i, _)| i)
+}
+
+/// Where the stable prefix of a chat template that opens each message with `turn_start` (Qwen's
+/// `<|im_start|>`) ends: at the opening of the message after its first `blocks` ones (the system
+/// messages, the tools in the first), when that is at least [`PREFIX_MIN`] tokens and leaves a
+/// token to feed. Qwen's template refuses to render the system alone (« No user query found in
+/// messages »), so the prefix is found in the request's own tokens.
+fn turn_cut(ids: &[u32], turn_start: u32, blocks: usize) -> Option<usize> {
+    if blocks == 0 {
+        return None;
+    }
+    let p = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, &t)| t == turn_start)
+        .nth(blocks)
+        .map(|(i, _)| i)?;
+    (p >= PREFIX_MIN && p < ids.len()).then_some(p)
+}
+
+/// The pin a new stable prefix takes: a free one, else the one used least recently.
+fn pin_to_replace(pins: &[PinState]) -> usize {
+    pins.iter()
+        .enumerate()
+        .min_by_key(|(_, p)| (!p.tokens.is_empty(), p.used))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 /// A lane of the engine: the tokens whose K/V its cache holds, position by position, and when it
 /// last served.
 #[derive(Default)]
@@ -282,6 +328,10 @@ pub struct Worker<B: Backend> {
     /// recently used.
     snaps: Vec<Snap>,
     lanes: Vec<LaneState>,
+    /// The stable prefixes (tools and system) kept apart from the lanes ([`Backend::pin_slots`]):
+    /// a lane given to another conversation (an agent's side request, the title) takes their
+    /// snapshots with it, not these.
+    pins: Vec<PinState>,
     clock: u64,
     /// The token that opens a message (Qwen's `<|im_start|>`): where the snapshots of a prompt are
     /// taken.
@@ -332,6 +382,89 @@ struct Gen<'c> {
     /// `ignore_eos`: the end-of-generation tokens masked, at every step (`true`: a draw that is
     /// not the argmax) or only when the best token is one of them.
     ignore_eos: Option<(Vec<u32>, bool)>,
+    /// `think_*`: the id of `</think>` and the request's own sampling, taken up once that token is
+    /// drawn (the sampler draws with the `think_*` knobs until then). `None`: one sampling for
+    /// the whole answer.
+    think: Option<(u32, Sampling)>,
+}
+
+/// The request's `chat_template_kwargs` for the template, and whether the answer thinks. Given as
+/// they are (`enable_thinking`, Qwen4's `reasoning_effort` and `preserve_thinking`…); without
+/// `enable_thinking` nor `reasoning_effort`, `enable_thinking` is the family's default, as before.
+/// `enable_thinking` is never added when `reasoning_effort` is given (Qwen4's template
+/// refuses `enable_thinking: true` with `off`, and `false` with another effort), except for a
+/// template that knows no `reasoning_effort` (Qwen3.6's): there `off` is `enable_thinking: false`
+/// and every other effort `true`, so that one client serves both. The answer thinks by
+/// `enable_thinking` when given, else by `reasoning_effort != "off"`, else by the default.
+pub fn template_kwargs(body: &Value, family: herbert_chat::Family, source: &str) -> (Value, bool) {
+    let mut kw = body
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let default = family.thinks_by_default();
+    let enable = kw.get("enable_thinking").and_then(Value::as_bool);
+    let effort = kw
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match (&effort, enable) {
+        (None, None) => {
+            kw.insert("enable_thinking".into(), json!(default));
+        }
+        (Some(e), None) if !source.contains("reasoning_effort") => {
+            kw.insert("enable_thinking".into(), json!(e != "off"));
+        }
+        _ => {}
+    }
+    let thinking = enable.unwrap_or_else(|| effort.as_deref().map_or(default, |e| e != "off"));
+    (Value::Object(kw), thinking)
+}
+
+/// `think_temperature`, `think_top_p`, `think_top_k`, `think_min_p` (herbert's): the sampling
+/// inside `<think>`, each one absent the request's own, the same seed. `None` when none is given.
+fn think_sampling(body: &Value, s: Sampling) -> Option<Sampling> {
+    let given = [
+        "think_temperature",
+        "think_top_p",
+        "think_top_k",
+        "think_min_p",
+    ]
+    .iter()
+    .any(|k| body.get(*k).is_some_and(|v| !v.is_null()));
+    given.then(|| Sampling {
+        temperature: body["think_temperature"]
+            .as_f64()
+            .map_or(s.temperature, |v| v as f32),
+        top_k: body["think_top_k"].as_u64().map_or(s.top_k, |v| v as usize),
+        top_p: body["think_top_p"].as_f64().map_or(s.top_p, |v| v as f32),
+        min_p: body["think_min_p"].as_f64().map_or(s.min_p, |v| v as f32),
+        seed: s.seed,
+    })
+}
+
+/// Whether the prompt ends inside an open `<think>` (the test of herbert-chat's
+/// `Parser::after_prompt`).
+fn inside_think(ids: &[u32], open: u32, close: u32) -> bool {
+    let tail = &ids[ids.len().saturating_sub(8)..];
+    tail.iter()
+        .rposition(|&t| t == open)
+        .is_some_and(|o| !tail[o..].contains(&close))
+}
+
+/// After a token drawn: `</think>` drawn with `think_*` given, the request's own sampling from the
+/// next token on (the same generator state, [`Sampler::retune`]).
+fn after_draw(sampler: &mut Sampler, think: &mut Option<(u32, Sampling)>, t: u32) {
+    if let Some((close, answer)) = *think {
+        if t == close {
+            sampler.retune(answer);
+            *think = None;
+        }
+    }
+}
+
+fn round6(v: f32) -> f64 {
+    (v as f64 * 1e6).round() / 1e6
 }
 
 impl Gen<'_> {
@@ -378,6 +511,7 @@ impl Gen<'_> {
         if self.repeat != 1.0 && self.seen_set.insert(t) {
             self.seen.push(t);
         }
+        after_draw(&mut self.sampler, &mut self.think, t);
         t
     }
 
@@ -413,6 +547,59 @@ impl Gen<'_> {
             }
         }
     }
+}
+
+/// Where the `k`-th piece of a prefill of `a..b` starts (the tokens fed when the engine asks before
+/// it), pieces of `rows` tokens from `a`; `a` when the engine does not say how long its pieces are
+/// (`rows` 0).
+fn piece_start(a: usize, b: usize, rows: usize, k: usize) -> usize {
+    if rows == 0 {
+        a
+    } else {
+        a.saturating_add(k.saturating_mul(rows)).min(b)
+    }
+}
+
+/// llama-server's `prompt_progress` (a streamed request with `return_progress: true`): `total` the
+/// prompt's tokens, `cache` those reused (the first count reported: the position the request's
+/// first prefill starts from), `processed` those in the state (`cache` included), `time_ms` since
+/// the prompt's start. One count goes out once.
+struct Progress {
+    total: usize,
+    cache: Option<usize>,
+    last: Option<usize>,
+}
+
+impl Progress {
+    fn new(total: usize) -> Progress {
+        Progress {
+            total,
+            cache: None,
+            last: None,
+        }
+    }
+
+    /// The object at `processed` tokens, `None` when that count already went out.
+    fn at(&mut self, processed: usize, time_ms: f64) -> Option<Value> {
+        let cache = *self.cache.get_or_insert(processed);
+        if self.last == Some(processed) {
+            return None;
+        }
+        self.last = Some(processed);
+        Some(
+            json!({ "total": self.total, "cache": cache, "processed": processed, "time_ms": time_ms }),
+        )
+    }
+}
+
+/// A chunk of a streamed answer that carries the prompt's progress: an empty assistant delta, as
+/// llama-server sends it (b122: `{"role": "assistant", "content": null}`).
+fn progress_chunk(id: u64, created: u64, model: &str, fingerprint: &str, progress: Value) -> Value {
+    json!({
+        "id": format!("chatcmpl-herbert-{id}"), "object": "chat.completion.chunk", "created": created, "model": model, "system_fingerprint": fingerprint,
+        "choices": [{ "index": 0, "delta": { "role": "assistant", "content": null }, "finish_reason": null }],
+        "prompt_progress": progress,
+    })
 }
 
 /// Fewer shared tokens than this are not worth a copy of the state.
@@ -507,6 +694,9 @@ impl<B: Backend> Worker<B> {
         o: WorkerOptions,
     ) -> Worker<B> {
         let lanes = (0..engine.lanes()).map(|_| LaneState::default()).collect();
+        let pins = (0..engine.pin_slots())
+            .map(|_| PinState::default())
+            .collect();
         let turn_start = tokenizer.token_to_id("<|im_start|>");
         let image_tokens = match (
             tokenizer.token_to_id("<|image>"),
@@ -544,6 +734,7 @@ impl<B: Backend> Worker<B> {
             aside: Vec::new(),
             snaps: Vec::new(),
             lanes,
+            pins,
             clock: 0,
             turn_start,
             image_tokens,
@@ -660,7 +851,7 @@ impl<B: Backend> Worker<B> {
         &self,
         messages: &Value,
         tools: Option<&Value>,
-        thinking: bool,
+        kwargs: &Value,
         ids: &[u32],
     ) -> Option<usize> {
         let system: Vec<Value> = messages
@@ -671,7 +862,7 @@ impl<B: Backend> Worker<B> {
             .collect();
         let text = self
             .template
-            .render(&Value::Array(system), tools, thinking, false)
+            .render_kwargs(&Value::Array(system), tools, kwargs, false)
             .ok()?;
         let p = self
             .tokenizer
@@ -685,10 +876,11 @@ impl<B: Backend> Worker<B> {
 
     /// `ids[from..to]` fed: the text by the engine's prefill blocks, each image or recording whole
     /// through its tower. The greedy token of the last token when it is text (0 after a
-    /// medium), `None` when `stop` said so (the state then holds what was fed).
+    /// medium), `None` when `stop` said so (the state then holds what was fed). `stop` gets the
+    /// tokens of `ids` fed when it is asked (before each piece of the engine's prefill,
+    /// [`Backend::prefill_piece`], and before each medium): the prompt's progress.
     #[allow(clippy::too_many_arguments)]
     /// `budget`: the soft tokens of an image at most (the processor's `max_soft_tokens`).
-    #[allow(clippy::too_many_arguments)]
     fn feed(
         engine: &mut B,
         ids: &[u32],
@@ -698,8 +890,17 @@ impl<B: Backend> Worker<B> {
         images: &[Image],
         budget: usize,
         recordings: &[Recording],
-        stop: &mut dyn FnMut() -> bool,
+        stop: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Option<u32>, String> {
+        let rows = engine.prefill_piece();
+        let text = |engine: &mut B, a: usize, b: usize, stop: &mut dyn FnMut(usize) -> bool| {
+            let mut k = 0;
+            engine.prefill_until(&ids[a..b], &mut || {
+                let fed = piece_start(a, b, rows, k);
+                k += 1;
+                stop(fed)
+            })
+        };
         let (mut at, mut last) = (from, Some(0));
         for s in spans
             .iter()
@@ -714,12 +915,12 @@ impl<B: Backend> Worker<B> {
             }
             if at < s.start {
                 engine.set_rope_shift(rope_shift_at(at, spans))?;
-                last = engine.prefill_until(&ids[at..s.start], stop)?;
+                last = text(engine, at, s.start, stop)?;
                 if last.is_none() {
                     return Ok(None);
                 }
             }
-            if stop() {
+            if stop(s.start) {
                 return Ok(None);
             }
             engine.set_rope_shift(rope_shift_at(s.start, spans))?;
@@ -735,7 +936,7 @@ impl<B: Backend> Worker<B> {
         // The text after the last medium, and the tokens generated after it, turn by its offset.
         engine.set_rope_shift(rope_shift_at(at, spans))?;
         if at < to {
-            last = engine.prefill_until(&ids[at..to], stop)?;
+            last = text(engine, at, to, stop)?;
         }
         Ok(last)
     }
@@ -1075,6 +1276,34 @@ impl<B: Backend> Worker<B> {
         Ok(())
     }
 
+    /// The live state, which holds `history` (a request's stable prefix), kept as a pin unless one
+    /// holds it already (then only touched); the least recently used pin given up when every
+    /// one is taken.
+    fn pin_prefix(&mut self, id: u64) -> Result<(), String> {
+        if self.pins.is_empty() {
+            return Ok(());
+        }
+        self.clock += 1;
+        if let Some(p) = self.pins.iter_mut().find(|p| p.tokens == self.history) {
+            p.used = self.clock;
+            return Ok(());
+        }
+        let i = pin_to_replace(&self.pins);
+        let t = Instant::now();
+        let bytes = self.engine.pin(i)?;
+        eprintln!(
+            "[req {id}] pin {i}: the stable prefix of {} tokens (tools and system) kept apart from the lanes, {:.1} MiB in {:.1} ms",
+            self.history.len(),
+            bytes as f64 / (1u64 << 20) as f64,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        self.pins[i] = PinState {
+            tokens: self.history.clone(),
+            used: self.clock,
+        };
+        Ok(())
+    }
+
     /// A state that cannot be cut back, brought back inside what it holds: the longest snapshot of
     /// the current lane that `all` extends (the one taken at the end of the prompt) restored,
     /// the position it stands for returned; the caller feeds the rest of `all`.
@@ -1124,6 +1353,31 @@ impl<B: Backend> Worker<B> {
         } else {
             None
         };
+        // A pin longer than what the live state and the snapshots give: put back in the lane a new
+        // conversation would get.
+        let have = best
+            .map_or(0, |(_, n)| n)
+            .max(if live { self.history.len() } else { 0 });
+        let pinned = if cache {
+            pin_to_take(&self.pins, ids, have)
+        } else {
+            None
+        };
+        if let Some(i) = pinned {
+            let lane = (0..self.lanes.len())
+                .min_by_key(|&l| self.lanes[l].used)
+                .unwrap_or(0);
+            self.engine.set_lane(lane)?;
+            let n = self.pins[i].tokens.len();
+            let pos = self.engine.unpin(i)?;
+            if pos != n {
+                return Err(format!("pin {i} stands for {pos} positions, not {n}"));
+            }
+            self.pins[i].used = self.clock;
+            self.history = self.pins[i].tokens.clone();
+            self.lanes[lane].used = self.clock;
+            return Ok(format!("pin {i}, lane {lane}"));
+        }
         let how = match best {
             Some((i, n)) if n > 0 && (!live || n > self.history.len()) => {
                 self.snaps[i].used = self.clock;
@@ -1197,10 +1451,7 @@ impl<B: Backend> Worker<B> {
             .get("tools")
             .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
         let stream = body["stream"].as_bool().unwrap_or(false);
-        let thinking = body
-            .pointer("/chat_template_kwargs/enable_thinking")
-            .and_then(Value::as_bool)
-            .unwrap_or(self.dialect.family.thinks_by_default());
+        let (kwargs, thinking) = template_kwargs(&body, self.dialect.family, &self.template.source);
         let per_token = body["timings_per_token"].as_bool().unwrap_or(false);
         let include_usage = body
             .pointer("/stream_options/include_usage")
@@ -1213,6 +1464,8 @@ impl<B: Backend> Worker<B> {
             min_p: body["min_p"].as_f64().unwrap_or(0.05) as f32,
             seed: body["seed"].as_u64().unwrap_or_else(unix),
         };
+        // `think_*`: inside `<think>` only (nothing when the answer does not think).
+        let think_req = think_sampling(&body, sampling).filter(|_| thinking);
         let presence = body["presence_penalty"]
             .as_f64()
             .map(|v| v as f32)
@@ -1239,14 +1492,49 @@ impl<B: Backend> Worker<B> {
         let ignore_eos = body["ignore_eos"].as_bool().unwrap_or(false);
         let mask_always =
             ignore_eos && (sampling.temperature > 0.0 || presence != 0.0 || frequency != 0.0);
+        // `closed_choice` (herbert's): the answer is one of a few words, each one token, read from
+        // the logits of the first step (a decision, no text generated); checked before
+        // anything is fed.
+        let closed = match body.get("closed_choice") {
+            None | Some(Value::Null) => None,
+            Some(c) => {
+                let encode = |w: &str| {
+                    self.tokenizer
+                        .encode(w, false)
+                        .map(|e| e.get_ids().to_vec())
+                        .unwrap_or_default()
+                };
+                let words =
+                    closed_choice(c, encode).map_err(|m| bad(format!("{}: {m}", self.model)))?;
+                let forced = tools.is_some()
+                    && matches!(
+                        ToolChoice::parse(body.get("tool_choice")),
+                        Ok(ToolChoice::Required | ToolChoice::Named(_))
+                    );
+                if stream || forced {
+                    return Err(bad(format!("{}: closed_choice answers in one message, without stream nor tool_choice \"required\"", self.model)));
+                }
+                Some(words)
+            }
+        };
 
-        let prompt = match raw {
+        let mut prompt = match raw {
             Some(p) => p.to_string(),
             None => self
                 .template
-                .render(messages, tools, thinking, true)
+                .render_kwargs(messages, tools, &kwargs, true)
                 .map_err(|e| bad(e.to_string()))?,
         };
+        // `closed_choice` with Gemma 4's thinking on: the model would open its channel first (the
+        // words then weigh nothing, 0.001 of the distribution on an Arc 140V laptop): an empty
+        // channel, closed, ends the prompt, the decision is read after it.
+        if closed.is_some()
+            && thinking
+            && raw.is_none()
+            && self.dialect.family == herbert_chat::Family::Gemma
+        {
+            prompt.push_str(CLOSED_THOUGHT);
+        }
         self.log_file(id, "prompt.txt", prompt.as_bytes());
         let ids: Vec<u32> = self
             .tokenizer
@@ -1351,8 +1639,34 @@ impl<B: Backend> Worker<B> {
                 json!({ "error": { "code": 400, "type": "exceed_context_size_error", "message": format!("the request exceeds the available context size ({} tokens, n_ctx {cap})", ids.len()), "n_prompt_tokens": ids.len(), "n_ctx": cap } }),
             ));
         }
-        let gone = || tx.is_closed();
         let t_prompt = Instant::now();
+        // `return_progress` (llama-server's, streamed answers only): a chunk with `prompt_progress`
+        // before each piece of the prefill, the first at the tokens reused, the last at the
+        // whole prompt (sent once it is fed). Otherwise the question asked between two
+        // pieces is only whether the client went away.
+        let progress_on = stream && body["return_progress"].as_bool().unwrap_or(false);
+        let mut progress = Progress::new(ids.len());
+        let progress_created = unix();
+        let (model_name, fingerprint) = (self.model.clone(), self.o.fingerprint);
+        let mut report = |fed: usize| -> bool {
+            if progress_on {
+                if let Some(p) = progress.at(fed, t_prompt.elapsed().as_secs_f64() * 1e3) {
+                    if tx
+                        .blocking_send(Out::Chunk(progress_chunk(
+                            id,
+                            progress_created,
+                            &model_name,
+                            fingerprint,
+                            p,
+                        )))
+                        .is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+            tx.is_closed()
+        };
         // What the request found in the cache, and what it computed for the prefix cache
         // (`computed`, `from_disk`).
         let (mut from_disk, mut computed) = (0usize, 0usize);
@@ -1422,7 +1736,7 @@ impl<B: Backend> Worker<B> {
                 .o
                 .prefix
                 .as_ref()
-                .and_then(|_| self.stable_prefix(messages, tools, thinking, &ids));
+                .and_then(|_| self.stable_prefix(messages, tools, &kwargs, &ids));
             if let (Some(pc), Some(p)) = (&self.o.prefix, stable) {
                 if common >= p {
                     pc.used(&ids[..p]);
@@ -1486,7 +1800,7 @@ impl<B: Backend> Worker<B> {
                         &images,
                         budget,
                         &recordings,
-                        &mut || gone(),
+                        &mut report,
                     )
                     .map_err(internal)?;
                     let pos = self.engine.pos();
@@ -1514,9 +1828,11 @@ impl<B: Backend> Worker<B> {
             common = self.history.len();
         }
         eprintln!(
-            "[req {id}] {} messages, {} tools, thinking {thinking}, stream {stream}, temperature {} top_k {} top_p {} min_p {} presence {presence} frequency {frequency} repetition_penalty {repeat} seed {}, max_tokens {max_tokens} · prompt {} tokens, {common} reused from the cache ({how}), {} to feed",
+            "[req {id}] {} messages, {} tools, thinking {thinking}{}{}, stream {stream}, temperature {} top_k {} top_p {} min_p {} presence {presence} frequency {frequency} repetition_penalty {repeat} seed {}, max_tokens {max_tokens} · prompt {} tokens, {common} reused from the cache ({how}), {} to feed",
             messages.as_array().map_or(0, Vec::len),
             tools.and_then(Value::as_array).map_or(0, Vec::len),
+            kwargs.get("reasoning_effort").map_or(String::new(), |e| format!(" (effort {e})")),
+            think_req.map_or(String::new(), |s| format!(" (think: temperature {} top_k {} top_p {} min_p {})", s.temperature, s.top_k, s.top_p, s.min_p)),
             sampling.temperature,
             sampling.top_k,
             sampling.top_p,
@@ -1588,6 +1904,35 @@ impl<B: Backend> Worker<B> {
                 .map(|c| reuse_point(c, align, &spans))
                 .filter(|&c| c > start)
                 .collect();
+            // The end of the stable prefix (tools and system, [`Worker::stable_prefix`]): always a
+            // cut, kept as a pin, so that the next conversation with the same tools and
+            // system starts from it whatever the lanes went through.
+            let pin_at = if self.pins.is_empty() {
+                None
+            } else {
+                let blocks = messages
+                    .as_array()
+                    .map_or(0, |m| {
+                        m.iter()
+                            .take_while(|m| {
+                                matches!(m["role"].as_str(), Some("system" | "developer"))
+                            })
+                            .count()
+                    })
+                    .max(tools.is_some() as usize);
+                let turns = self.turn_start.and_then(|t| turn_cut(&ids, t, blocks));
+                self.stable_prefix(messages, tools, &kwargs, &ids)
+                    .or(turns)
+                    .map(|p| reuse_point(p, align, &spans))
+            };
+            match pin_at {
+                Some(p) if p == start && self.history.len() == p => {
+                    self.pin_prefix(id).map_err(internal)?
+                }
+                Some(p) if p > start => cuts.push(p),
+                _ => {}
+            }
+            cuts.sort_unstable();
             cuts.dedup();
             for cut in cuts {
                 let fed = Self::feed(
@@ -1599,7 +1944,7 @@ impl<B: Backend> Worker<B> {
                     &images,
                     budget,
                     &recordings,
-                    &mut || gone(),
+                    &mut report,
                 )
                 .map_err(internal)?;
                 let pos = self.engine.pos();
@@ -1610,6 +1955,9 @@ impl<B: Backend> Worker<B> {
                 }
                 start = cut;
                 self.snapshot().map_err(internal)?;
+                if pin_at == Some(cut) {
+                    self.pin_prefix(id).map_err(internal)?;
+                }
             }
         }
         let Some(argmax) = Self::feed(
@@ -1621,7 +1969,7 @@ impl<B: Backend> Worker<B> {
             &images,
             budget,
             &recordings,
-            &mut || gone(),
+            &mut report,
         )
         .map_err(internal)?
         else {
@@ -1631,6 +1979,11 @@ impl<B: Backend> Worker<B> {
             return Ok(());
         };
         self.history.extend_from_slice(&ids[start..]);
+        // The whole prompt in the state: the last progress (`processed == total`), just before the
+        // first token.
+        if progress_on && report(ids.len()) {
+            return Ok(());
+        }
         // What the request computed (the prefix computed for the cache included); `common`: what it
         // did not.
         common -= computed;
@@ -1727,8 +2080,35 @@ impl<B: Backend> Worker<B> {
             self.snapshot().map_err(internal)?;
             eprintln!("[req {id}] tools: the state at the start of the answer kept as a snapshot ({:.1} MiB in {:.1} ms), to take back a call written in text", self.engine.snapshot_bytes() as f64 / (1u64 << 20) as f64, t.elapsed().as_secs_f64() * 1e3);
         }
+        // `think_*`: applied when the prompt ends inside an open `<think>`, until `</think>` is
+        // drawn.
+        let think = match (
+            think_req,
+            self.tokenizer.token_to_id("<think>"),
+            self.tokenizer.token_to_id("</think>"),
+        ) {
+            (Some(s), Some(open), Some(close)) if inside_think(&ids, open, close) => {
+                Some((s, close))
+            }
+            _ => None,
+        };
+        let greedy = sampling.is_greedy() && think.map_or(true, |(s, _)| s.is_greedy());
+        self.engine
+            .set_temperature(think.map_or(sampling.temperature, |(s, _)| {
+                s.temperature.max(sampling.temperature)
+            }));
+        // Echoed in the answer (`herbert`): what was applied.
+        let mut echo = serde_json::Map::new();
+        if let Some((s, _)) = think {
+            echo.insert("think_sampling".into(), json!({ "temperature": round6(s.temperature), "top_p": round6(s.top_p), "top_k": s.top_k, "min_p": round6(s.min_p) }));
+        }
+        if let Some(e) = kwargs.get("reasoning_effort") {
+            echo.insert("reasoning_effort".into(), e.clone());
+        }
         let mut g = Gen {
-            sampler: Sampler::new(sampling).suppressing(self.o.suppress.clone()),
+            sampler: Sampler::new(think.map_or(sampling, |(s, _)| s))
+                .suppressing(self.o.suppress.clone()),
+            think: think.map(|(_, c)| (c, sampling)),
             cons,
             parser: self.dialect.parser(&self.tokenizer, tools, &ids),
             produced: Vec::new(),
@@ -1785,7 +2165,11 @@ impl<B: Backend> Worker<B> {
         });
         let mut repeated = None;
         let mut switches = 0usize;
-        let room = if max_tokens == 0 {
+        // `closed_choice`: one step, its token not fed (the state stays the prompt's, the next
+        // request finds it whole).
+        let room = if closed.is_some() {
+            1
+        } else if max_tokens == 0 {
             cap - ids.len()
         } else {
             max_tokens.min(cap - ids.len())
@@ -1855,12 +2239,31 @@ impl<B: Backend> Worker<B> {
         if n_probs > 0 {
             probs.push(top_candidates(self.engine.logits(), n_probs));
         }
-        let first = g.pick(argmax, self.engine.logits());
+        let mut decision = None;
+        let first = match &closed {
+            Some(words) => {
+                let d = closed_pick(self.engine.logits(), words);
+                eprintln!(
+                    "[req {id}] closed_choice: « {} » ({})",
+                    d.word,
+                    d.probabilities
+                        .iter()
+                        .map(|(w, p)| format!("{w} {p:.3}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let t = d.token;
+                decision = Some(d);
+                t
+            }
+            None => g.pick(argmax, self.engine.logits()),
+        };
         g.produced.push(first);
         if let Some(w) = watch.as_mut() {
             w.push(first);
         }
-        let mut ended = stops.contains(&first);
+        // `closed_choice`: the word is the whole answer, nothing parsed nor generated after it.
+        let mut ended = decision.is_some() || stops.contains(&first);
         let mut switch = false;
         if !ended {
             let (pieces, sw) = g.take(&tok, first);
@@ -1907,7 +2310,7 @@ impl<B: Backend> Worker<B> {
                         &images,
                         budget,
                         &recordings,
-                        &mut || false,
+                        &mut |_| false,
                     )
                     .map_err(internal)?;
                 }
@@ -1949,48 +2352,51 @@ impl<B: Backend> Worker<B> {
                 finish = "length";
                 break;
             }
-            let fed = self
-                .engine
-                .generate(seg_first, steps, &mut |argmax, logits| {
-                    if tx.is_closed() {
-                        cancelled = true;
-                        return None;
-                    }
-                    if n_probs > 0 {
-                        probs.push(top_candidates(logits, n_probs));
-                    }
-                    let t = g.pick(argmax, logits);
-                    g.produced.push(t);
-                    if stops.contains(&t) {
-                        ended = true;
-                        return None;
-                    }
-                    let (pieces, sw) = g.take(&tok, t);
-                    if sw {
-                        switch = true;
-                        return None;
-                    }
-                    if !emit(
-                        pieces,
-                        g.produced.len(),
-                        t_gen.elapsed().as_secs_f64(),
-                        &mut content,
-                        &mut reasoning,
-                        &mut calls,
-                    ) {
-                        cancelled = true;
-                        return None;
-                    }
-                    // Going round in circles: this token is the last, sent and kept like the others
-                    // but not fed.
-                    if let Some(r) = watch.as_mut().and_then(|w| w.push(t)) {
-                        repeated = Some(r);
-                        ended = true;
-                        return None;
-                    }
-                    Some(t)
-                })
-                .map_err(internal)?;
+            let mut f = |argmax: u32, logits: &[u16]| {
+                if tx.is_closed() {
+                    cancelled = true;
+                    return None;
+                }
+                if n_probs > 0 {
+                    probs.push(top_candidates(logits, n_probs));
+                }
+                let t = g.pick(argmax, logits);
+                g.produced.push(t);
+                if stops.contains(&t) {
+                    ended = true;
+                    return None;
+                }
+                let (pieces, sw) = g.take(&tok, t);
+                if sw {
+                    switch = true;
+                    return None;
+                }
+                if !emit(
+                    pieces,
+                    g.produced.len(),
+                    t_gen.elapsed().as_secs_f64(),
+                    &mut content,
+                    &mut reasoning,
+                    &mut calls,
+                ) {
+                    cancelled = true;
+                    return None;
+                }
+                // Going round in circles: this token is the last, sent and kept like the others but
+                // not fed.
+                if let Some(r) = watch.as_mut().and_then(|w| w.push(t)) {
+                    repeated = Some(r);
+                    ended = true;
+                    return None;
+                }
+                Some(t)
+            };
+            let fed = if greedy {
+                self.engine.generate_greedy(seg_first, steps, &mut f)
+            } else {
+                self.engine.generate(seg_first, steps, &mut f)
+            }
+            .map_err(internal)?;
             self.history
                 .extend_from_slice(&g.produced[seg_base..seg_base + fed]);
             if !switch && !ended && !cancelled {
@@ -2026,6 +2432,11 @@ impl<B: Backend> Worker<B> {
             &mut reasoning,
             &mut calls,
         );
+        // `closed_choice`: the word chosen, a whole answer (its one step is not a cut).
+        if let (Some(d), false) = (&decision, cancelled) {
+            finish = "stop";
+            content = d.word.clone();
+        }
         if !calls.is_empty() && finish == "stop" {
             finish = "tool_calls";
         }
@@ -2095,11 +2506,11 @@ impl<B: Backend> Worker<B> {
             );
         }
         let answer = if stream {
-            let _ = tx.blocking_send(Out::Chunk(chunk(
-                json!({}),
-                Some(finish),
-                Some(t_all.clone()),
-            )));
+            let mut last = chunk(json!({}), Some(finish), Some(t_all.clone()));
+            if !echo.is_empty() {
+                last["herbert"] = Value::Object(echo.clone());
+            }
+            let _ = tx.blocking_send(Out::Chunk(last));
             if include_usage {
                 let _ = tx.blocking_send(Out::Chunk(json!({ "id": cid, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage, "timings": t_all })));
             }
@@ -2107,13 +2518,19 @@ impl<B: Backend> Worker<B> {
             json!({ "streamed": true, "content": content, "reasoning_content": reasoning, "tool_calls": calls, "finish_reason": finish, "usage": usage, "timings": t_all })
         } else {
             let mut msg = json!({ "role": "assistant", "content": content });
+            if let Some(d) = &decision {
+                msg["closed_choice"] = d.to_json();
+            }
             if !reasoning.is_empty() {
                 msg["reasoning_content"] = json!(reasoning);
             }
             if !calls.is_empty() {
                 msg["tool_calls"] = json!(calls);
             }
-            let full = json!({ "id": cid, "object": "chat.completion", "created": created, "model": model, "system_fingerprint": fingerprint, "choices": [{ "index": 0, "message": msg, "finish_reason": finish }], "usage": usage, "timings": t_all });
+            let mut full = json!({ "id": cid, "object": "chat.completion", "created": created, "model": model, "system_fingerprint": fingerprint, "choices": [{ "index": 0, "message": msg, "finish_reason": finish }], "usage": usage, "timings": t_all });
+            if !echo.is_empty() {
+                full["herbert"] = Value::Object(echo.clone());
+            }
             let _ = tx.blocking_send(Out::Message(full.clone()));
             full
         };
@@ -2259,10 +2676,516 @@ fn embedding_inputs(input: &Value, kinds: (bool, bool)) -> Result<Vec<EmbeddingI
     }
 }
 
+/// Gemma 4's thinking channel, empty and closed, after which a `closed_choice` is read when
+/// thinking is on.
+pub const CLOSED_THOUGHT: &str = "<|channel>thought\n<channel|>";
+
+/// The words of a `closed_choice` and their tokens: an array of 2 to 16 distinct strings, each one
+/// token (`encode`, without special tokens), the tokens distinct. Refused with a message otherwise.
+pub fn closed_choice(
+    choice: &Value,
+    encode: impl Fn(&str) -> Vec<u32>,
+) -> Result<Vec<(String, u32)>, String> {
+    let list = choice
+        .as_array()
+        .ok_or("closed_choice is an array of words")?;
+    if list.len() < 2 || list.len() > 16 {
+        return Err(format!(
+            "closed_choice takes 2 to 16 words, not {}",
+            list.len()
+        ));
+    }
+    let mut words: Vec<(String, u32)> = Vec::new();
+    for w in list {
+        let w = w.as_str().ok_or("closed_choice is an array of words")?;
+        let ids = encode(w);
+        if ids.len() != 1 {
+            return Err(format!(
+                "closed_choice: « {w} » is {} tokens, not one",
+                ids.len()
+            ));
+        }
+        if words.iter().any(|(_, t)| *t == ids[0]) {
+            return Err(format!(
+                "closed_choice: « {w} » is the token of another word"
+            ));
+        }
+        words.push((w.to_string(), ids[0]));
+    }
+    Ok(words)
+}
+
+/// What a `closed_choice` decided: the word whose token has the highest logit, the probabilities of
+/// the words among themselves (softmax over their logits) and `mass`, their whole probability in
+/// the model's distribution (how much the model wanted to answer by one of them at all).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub word: String,
+    pub token: u32,
+    pub probabilities: Vec<(String, f64)>,
+    pub mass: f64,
+}
+
+impl Decision {
+    pub fn to_json(&self) -> Value {
+        let p: serde_json::Map<String, Value> = self
+            .probabilities
+            .iter()
+            .map(|(w, p)| (w.clone(), json!(p)))
+            .collect();
+        let confidence = self
+            .probabilities
+            .iter()
+            .find(|(w, _)| *w == self.word)
+            .map_or(0.0, |(_, p)| *p);
+        json!({ "choice": self.word, "confidence": confidence, "probabilities": p, "mass": self.mass })
+    }
+}
+
+pub fn closed_pick(logits: &[u16], words: &[(String, u32)]) -> Decision {
+    let f = |t: u32| {
+        logits
+            .get(t as usize)
+            .map_or(f32::NEG_INFINITY, |&h| herbert_chat::half16::to_f32(h)) as f64
+    };
+    let max_all = logits
+        .iter()
+        .map(|&h| herbert_chat::half16::to_f32(h))
+        .fold(f32::NEG_INFINITY, f32::max) as f64;
+    let all: f64 = logits
+        .iter()
+        .map(|&h| (herbert_chat::half16::to_f32(h) as f64 - max_all).exp())
+        .sum();
+    let best = words
+        .iter()
+        .max_by(|a, b| {
+            f(a.1)
+                .partial_cmp(&f(b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.1.cmp(&a.1))
+        })
+        .expect("closed_choice has words");
+    let max = f(best.1);
+    let sum: f64 = words.iter().map(|w| (f(w.1) - max).exp()).sum();
+    let probabilities = words
+        .iter()
+        .map(|w| (w.0.clone(), (f(w.1) - max).exp() / sum))
+        .collect();
+    let mass = words.iter().map(|w| (f(w.1) - max_all).exp()).sum::<f64>() / all;
+    Decision {
+        word: best.0.clone(),
+        token: best.1,
+        probabilities,
+        mass,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::Vision;
+
+    /// Qwen4's choice of effort (its `chat_template.jinja`, the lines that read `enable_thinking`
+    /// and `reasoning_effort`), its system line and its generation prompt; the whole template
+    /// below when `HERBERT_QWEN4_DIR` is set.
+    const QWEN4_EFFORT: &str = "{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{- raise_exception('Unexpected reasoning effort') -}}{%- endif -%}\
+{%- if enable_thinking is none -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}{%- if reasoning_effort == 'off' -%}{{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('Conflicting thinking settings: enable_thinking=false') -}}{%- endif -%}{%- set effort = 'off' -%}{%- endif -%}\
+{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\
+{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}\
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}";
+
+    /// Qwen3.6's thinking switch (no effort): `enable_thinking`, true unless given false.
+    const QWEN36_THINK: &str = "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}\
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\\n\\n</think>\\n\\n' -}}{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}";
+
+    fn render_body(t: &Template, body: Value) -> (Result<String, String>, bool) {
+        let (kw, thinking) = template_kwargs(&body, herbert_chat::Family::Qwen, &t.source);
+        (
+            t.render_kwargs(&json!([{"role": "user", "content": "x"}]), None, &kw, true)
+                .map_err(|e| e.to_string()),
+            thinking,
+        )
+    }
+
+    fn qwen4_efforts(t: &Template) {
+        for e in ["off", "low", "high", "xhigh"] {
+            // Only `reasoning_effort`: no `enable_thinking` added, hence no « Conflicting thinking
+            // settings » (400).
+            let (p, thinking) =
+                render_body(t, json!({"chat_template_kwargs": {"reasoning_effort": e}}));
+            let p = p.unwrap_or_else(|m| panic!("effort {e}: {m}"));
+            assert!(
+                p.contains(&format!("Reasoning effort is set to {e}.")),
+                "{e}: {p}"
+            );
+            assert!(
+                p.ends_with(if e == "off" {
+                    "<|im_start|>assistant\n<think></think>"
+                } else {
+                    "<|im_start|>assistant\n<think>"
+                }),
+                "{e}: {p}"
+            );
+            assert_eq!(thinking, e != "off", "{e}");
+        }
+        // `enable_thinking` alone, as before: true is high, false off; nothing given, the family's
+        // default (high).
+        let (p, thinking) = render_body(
+            t,
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        );
+        assert!(p.unwrap().contains("set to off.") && !thinking);
+        let (p, thinking) = render_body(
+            t,
+            json!({"chat_template_kwargs": {"enable_thinking": true}}),
+        );
+        assert!(p.unwrap().contains("set to high.") && thinking);
+        let (p, thinking) = render_body(t, json!({}));
+        assert!(p.unwrap().contains("set to high.") && thinking);
+        // Both, agreeing: fine; in conflict: the template's error (a 400 in `Worker::answer` and
+        // `/apply-template`).
+        let (p, thinking) = render_body(
+            t,
+            json!({"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}}),
+        );
+        assert!(p.unwrap().contains("set to low.") && thinking);
+        let (p, _) = render_body(
+            t,
+            json!({"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "off"}}),
+        );
+        assert!(p.unwrap_err().contains("Conflicting thinking settings"));
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_qwen4s_template() {
+        qwen4_efforts(
+            &Template::from_source(QWEN4_EFFORT.to_string(), herbert_chat::Family::Qwen).unwrap(),
+        );
+    }
+
+    /// The whole template of the checkpoint (`HERBERT_QWEN4_DIR`, its `tokenizer-compat/`); skipped
+    /// without it.
+    #[test]
+    fn reasoning_effort_reaches_qwen4s_own_template() {
+        let Some(dir) = std::env::var_os("HERBERT_QWEN4_DIR") else {
+            return;
+        };
+        let t = Template::load(std::path::Path::new(&dir), herbert_chat::Family::Qwen).unwrap();
+        assert!(t.source.contains("reasoning_effort"));
+        qwen4_efforts(&t);
+        eprintln!("reasoning_effort_reaches_qwen4s_own_template: ran on {dir:?}");
+    }
+
+    /// A template without efforts (Qwen3.6's): `off` is `enable_thinking: false`, the others true.
+    #[test]
+    fn reasoning_effort_maps_onto_enable_thinking_without_efforts() {
+        let check = |t: &Template| {
+            for (e, end) in [
+                ("off", "<think>\n\n</think>\n\n"),
+                ("low", "<think>\n"),
+                ("high", "<think>\n"),
+                ("xhigh", "<think>\n"),
+            ] {
+                let (p, thinking) =
+                    render_body(t, json!({"chat_template_kwargs": {"reasoning_effort": e}}));
+                let p = p.unwrap();
+                assert!(
+                    p.ends_with(&format!("<|im_start|>assistant\n{end}")),
+                    "{e}: {p:?}"
+                );
+                assert_eq!(thinking, e != "off");
+            }
+            let (p, _) = render_body(
+                t,
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            );
+            assert!(p.unwrap().ends_with("<think>\n\n</think>\n\n"));
+            let (p, _) = render_body(t, json!({}));
+            assert!(p.unwrap().ends_with("assistant\n<think>\n"));
+        };
+        check(
+            &Template::from_source(QWEN36_THINK.to_string(), herbert_chat::Family::Qwen).unwrap(),
+        );
+        // Qwen3.6's own (`HERBERT_QWEN36_DIR`); skipped without it.
+        if let Some(dir) = std::env::var_os("HERBERT_QWEN36_DIR") {
+            let t = Template::load(std::path::Path::new(&dir), herbert_chat::Family::Qwen).unwrap();
+            assert!(!t.source.contains("reasoning_effort"));
+            check(&t);
+            eprintln!("reasoning_effort_maps_onto_enable_thinking_without_efforts: ran on {dir:?}");
+        }
+    }
+
+    #[test]
+    fn think_knobs_are_read_with_the_requests_defaults() {
+        let s = Sampling {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 4,
+        };
+        assert!(think_sampling(&json!({"temperature": 0.6}), s).is_none());
+        assert!(think_sampling(&json!({"think_temperature": null}), s).is_none());
+        let t = think_sampling(&json!({"think_temperature": 0.9}), s).unwrap();
+        assert_eq!(
+            (t.temperature, t.top_k, t.top_p, t.min_p, t.seed),
+            (0.9, 20, 0.95, 0.0, 4)
+        );
+        let t = think_sampling(&json!({"think_top_k": 5, "think_min_p": 0.1}), s).unwrap();
+        assert_eq!((t.temperature, t.top_k, t.min_p), (0.6, 5, 0.1));
+        // Inside an open `<think>` (ids 7 open, 8 close).
+        assert!(inside_think(&[1, 2, 3, 7], 7, 8));
+        assert!(!inside_think(&[1, 7, 8], 7, 8));
+        assert!(!inside_think(&[1, 2, 3], 7, 8));
+    }
+
+    /// The draws of an answer whose sampler is switched by [`after_draw`] (as [`Gen::pick`] does
+    /// after each token).
+    fn draws(rows: &[Vec<u16>], first: Sampling, mut think: Option<(u32, Sampling)>) -> Vec<u32> {
+        let mut s = Sampler::new(first);
+        rows.iter()
+            .map(|r| {
+                let am = (0..r.len())
+                    .max_by(|&a, &b| {
+                        herbert_chat::half16::to_f32(r[a])
+                            .total_cmp(&herbert_chat::half16::to_f32(r[b]))
+                            .then(b.cmp(&a))
+                    })
+                    .unwrap() as u32;
+                let t = s.choose(am, r);
+                after_draw(&mut s, &mut think, t);
+                t
+            })
+            .collect()
+    }
+
+    /// `think_*`: the same knobs as the request's give the same tokens as without them; the switch
+    /// falls on the token after `</think>`, the generator going on (one seed, one sequence).
+    #[test]
+    fn think_sampling_switches_after_the_closing_token() {
+        let h = herbert_chat::half16::from_f32;
+        const CLOSE: u32 = 3;
+        // Six rows that think (token 1 best, then `</think>` best at row 5), then twenty flat-ish
+        // rows of the answer.
+        let mut rows: Vec<Vec<u16>> = (0..5)
+            .map(|_| {
+                (0..16)
+                    .map(|i| h(if i == 1 { 5.0 } else { (i % 5) as f32 * 0.2 }))
+                    .collect()
+            })
+            .collect();
+        rows.push(
+            (0..16)
+                .map(|i| h(if i == CLOSE as usize { 9.0 } else { 0.0 }))
+                .collect(),
+        );
+        // (`</think>` never drawn in them, so that the rows without it below stay greedy
+        // throughout.)
+        rows.extend((0..20).map(|k| {
+            (0..16)
+                .map(|i| {
+                    h(if i == CLOSE as usize {
+                        -20.0
+                    } else {
+                        ((i * 7 + k) % 11) as f32 * 0.3
+                    })
+                })
+                .collect::<Vec<u16>>()
+        }));
+        let answer = Sampling {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 5,
+        };
+        // Same knobs inside and after: the same tokens, bit for bit.
+        assert_eq!(
+            draws(&rows, answer, Some((CLOSE, answer))),
+            draws(&rows, answer, None)
+        );
+        // Greedy inside `<think>`, then the answer's sampling: the argmax up to `</think>`
+        // included, then exactly the draws a fresh sampler of the answer makes (greedy
+        // draws do not move the generator).
+        let greedy = Sampling {
+            temperature: 0.0,
+            ..answer
+        };
+        let got = draws(&rows, greedy, Some((CLOSE, answer)));
+        assert_eq!(&got[..6], &[1, 1, 1, 1, 1, CLOSE]);
+        let fresh = draws(&rows[6..], answer, None);
+        assert_eq!(&got[6..], &fresh[..]);
+        assert_ne!(
+            &got[6..],
+            &draws(&rows[6..], greedy, None)[..],
+            "the answer must be drawn, not greedy"
+        );
+        // Without `</think>` drawn, the thinking knobs stay (here greedy to the end).
+        let no_close: Vec<Vec<u16>> = rows
+            .iter()
+            .take(5)
+            .cloned()
+            .chain(rows[6..].iter().cloned())
+            .collect();
+        assert_eq!(
+            draws(&no_close, greedy, Some((CLOSE, answer))),
+            draws(&no_close, greedy, None)
+        );
+        // 0.9 inside, 0.6 after, one seed: the answer goes on from the state the thinking left.
+        let hot = Sampling {
+            temperature: 0.9,
+            ..answer
+        };
+        let cool = Sampling {
+            temperature: 0.6,
+            ..answer
+        };
+        let mut hot_rows: Vec<Vec<u16>> = (0..10)
+            .map(|k| (0..16).map(|i| h(((i * 5 + k) % 7) as f32 * 0.4)).collect())
+            .collect();
+        hot_rows.push(rows[5].clone());
+        hot_rows.extend(rows[6..].iter().cloned());
+        let got = draws(&hot_rows, hot, Some((CLOSE, cool)));
+        let at = got.iter().position(|&t| t == CLOSE).unwrap();
+        let mut by_hand = Sampler::new(hot);
+        let mut want: Vec<u32> = Vec::new();
+        for (i, r) in hot_rows.iter().enumerate() {
+            want.push(by_hand.choose(0, r));
+            if i == at {
+                by_hand.retune(cool);
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    /// `return_progress`: what a prompt of 3 399 tokens, 496 of them reused, fed by pieces of 512
+    /// (then the final count after the last piece) sends, as llama-server b122 does: the first
+    /// at the cache, one per piece, the last at the total, each count once; the chunk an empty
+    /// assistant delta with `prompt_progress` in integers. Pins: a request starts from the
+    /// longest pin it extends, when the live state and the snapshots give less; a prompt
+    /// that is the pin itself (nothing left to feed) or that diverges inside it does not take it; a
+    /// new prefix takes a free pin, else the one used least recently.
+    #[test]
+    fn a_closed_choice_is_read_from_the_first_logits() {
+        let encode = |w: &str| match w {
+            "oui" => vec![5],
+            "non" => vec![7],
+            "Non" => vec![7],
+            _ => vec![1, 2],
+        };
+        let words = closed_choice(&json!(["oui", "non"]), encode).unwrap();
+        assert_eq!(words, vec![("oui".to_string(), 5), ("non".to_string(), 7)]);
+        assert!(closed_choice(&json!(["oui"]), encode)
+            .unwrap_err()
+            .contains("2 to 16"));
+        assert!(closed_choice(&json!(["oui", "peut-être"]), encode)
+            .unwrap_err()
+            .contains("not one"));
+        assert!(closed_choice(&json!(["non", "Non"]), encode)
+            .unwrap_err()
+            .contains("another word"));
+        assert!(closed_choice(&json!("oui"), encode).is_err());
+        // Logits: token 3 is the model's favourite, 7 beats 5 by ln 3: « non » at 0.75 among the
+        // two.
+        let h = |v: f32| herbert_chat::half16::from_f32(v);
+        let mut logits = vec![h(-10.0); 10];
+        logits[3] = h(4.0);
+        logits[5] = h(1.0);
+        logits[7] = h(1.0 + 3f32.ln());
+        let d = closed_pick(&logits, &words);
+        assert_eq!((d.word.as_str(), d.token), ("non", 7));
+        assert!(
+            (d.probabilities[1].1 - 0.75).abs() < 1e-2,
+            "{:?}",
+            d.probabilities
+        );
+        assert!(d.mass > 0.0 && d.mass < 0.25, "{}", d.mass);
+        assert_eq!(d.to_json()["choice"], json!("non"));
+    }
+
+    #[test]
+    fn a_request_starts_from_the_longest_pin_it_extends() {
+        let pin = |tokens: &[u32], used| PinState {
+            tokens: tokens.to_vec(),
+            used,
+        };
+        let pins = [
+            pin(&[1, 2, 3], 5),
+            pin(&[1, 2, 3, 4, 5], 2),
+            pin(&[], 0),
+            pin(&[9, 9], 7),
+        ];
+        assert_eq!(pin_to_take(&pins, &[1, 2, 3, 4, 5, 6], 0), Some(1));
+        assert_eq!(pin_to_take(&pins, &[1, 2, 3, 4, 5, 6], 5), None);
+        assert_eq!(pin_to_take(&pins, &[1, 2, 3, 4, 5], 0), Some(0));
+        assert_eq!(pin_to_take(&pins, &[1, 2, 3, 7, 5, 6], 0), Some(0));
+        assert_eq!(pin_to_take(&pins, &[1, 2, 3, 7, 5, 6], 3), None);
+        assert_eq!(pin_to_take(&pins, &[8, 2, 3], 0), None);
+        assert_eq!(pin_to_replace(&pins), 2);
+        assert_eq!(pin_to_replace(&pins[..2]), 1);
+        assert_eq!(
+            pin_to_replace(&[pin(&[1], 3), pin(&[2], 1), pin(&[3], 2)]),
+            1
+        );
+        // The end of the stable prefix in a Qwen prompt (`<|im_start|>` = 7): the opening of the
+        // first user message.
+        let mut ids = vec![7];
+        ids.extend(100..199);
+        ids.extend([7, 50, 51, 7, 60]);
+        assert_eq!(turn_cut(&ids, 7, 1), Some(100));
+        assert_eq!(turn_cut(&ids, 7, 2), Some(103));
+        assert_eq!((turn_cut(&ids, 7, 0), turn_cut(&ids, 7, 3)), (None, None));
+        assert_eq!(turn_cut(&[7, 1, 7, 2], 7, 1), None);
+    }
+
+    #[test]
+    fn the_prompt_progress_goes_from_the_cache_to_the_total() {
+        let (total, cache, rows) = (3399, 496, 512);
+        let mut p = Progress::new(total);
+        let mut sent = Vec::new();
+        // Two calls of the prefill (a snapshot cut at 2 048), as the worker makes them on a
+        // DeltaNet state.
+        for (a, b) in [(cache, 2048), (2048, total)] {
+            let pieces = (b - a).div_ceil(rows);
+            for k in 0..pieces {
+                sent.extend(p.at(piece_start(a, b, rows, k), k as f64));
+            }
+        }
+        sent.extend(p.at(total, 9606.0));
+        sent.extend(p.at(total, 9607.0));
+        let processed: Vec<u64> = sent
+            .iter()
+            .map(|v| v["processed"].as_u64().unwrap())
+            .collect();
+        assert_eq!(processed, [496, 1008, 1520, 2032, 2048, 2560, 3072, 3399]);
+        assert!(sent.iter().all(|v| v["total"].as_u64() == Some(3399)
+            && v["cache"].as_u64() == Some(496)
+            && v["time_ms"].is_f64()));
+        let c = progress_chunk(7, 1, "m", "f", sent[0].clone());
+        assert_eq!(
+            c["choices"][0]["delta"],
+            json!({ "role": "assistant", "content": null })
+        );
+        assert_eq!(
+            (
+                c["object"].as_str(),
+                c["prompt_progress"]["processed"].as_u64()
+            ),
+            (Some("chat.completion.chunk"), Some(496))
+        );
+        // An engine that does not say how long its pieces are: the start of each call, then the
+        // end.
+        assert_eq!(
+            (piece_start(10, 90, 0, 0), piece_start(10, 90, 0, 3)),
+            (10, 10)
+        );
+        assert_eq!(piece_start(10, 90, 64, 2), 90);
+    }
 
     #[test]
     fn a_reused_prefix_ends_after_an_image_on_its_tiles() {

@@ -6,21 +6,61 @@
 //! attention layer the mixer carries no DeltaNet weights.
 
 use crate::engine::packs::DeltaPacks;
-use crate::jit::{DeltaWeights, LayerWeights, Mixer};
+use crate::jit::{DeltaWeights, HyperWeights, LayerWeights, Mixer};
+
+/// Qwen4: a mixer of the streams, borrowed.
+pub fn hyper_weights(h: &crate::model::Hyper) -> HyperWeights<'_> {
+    HyperWeights {
+        norm: &h.norm,
+        down: &h.down.data_r16,
+        inject: h.inject.as_ref().map_or(&[][..], |i| &i.data_r16[..]),
+        up: &h.up.data_r16,
+    }
+}
 use crate::model::{LayerBlock, Model};
 
 pub fn layer_weights<'a>(
     model: &'a Model,
     packs: &'a [Option<DeltaPacks>],
 ) -> Vec<LayerWeights<'a>> {
-    const EMPTY: &[u16] = &[];
     model
         .decoder_layers
         .iter()
         .enumerate()
-        .map(|(l, layer)| {
+        .map(|(l, layer)| one_layer(model, layer, packs.get(l).and_then(Option::as_ref)))
+        .collect()
+}
+
+/// Qwen4: the MTP layer's weights (an attention layer), `None` without an MTP loaded.
+pub fn mtp_layer_weights(model: &Model) -> Option<LayerWeights<'_>> {
+    model.mtp.as_ref().map(|m| one_layer(model, &m.layer, None))
+}
+
+/// Qwen4: the MTP's other weights, with its layer's (`layer`, from [`mtp_layer_weights`]).
+pub fn mtp_weights<'a>(
+    model: &'a Model,
+    layer: &'a LayerWeights<'a>,
+) -> Option<crate::jit::MtpWeights<'a>> {
+    model.mtp.as_ref().map(|m| crate::jit::MtpWeights {
+        layer,
+        fc_embedding: &m.fc_embedding.data_r16,
+        fc_hidden: &m.fc_hidden.data_r16,
+        norm_embedding: &m.norm_embedding,
+        norm_hidden: &m.norm_hidden,
+        mixer: hyper_weights(&m.mixer),
+    })
+}
+
+fn one_layer<'a>(
+    model: &'a Model,
+    layer: &'a crate::model::DecoderLayer,
+    pack: Option<&'a DeltaPacks>,
+) -> LayerWeights<'a> {
+    const EMPTY: &[u16] = &[];
+    {
+        {
             let mlp = &layer.mlp;
-            let (attn, mixer) = match (&layer.block, packs.get(l).and_then(Option::as_ref)) {
+            let (attn, mixer) = match (&layer.block, pack) {
                 (LayerBlock::GatedDeltaNet(dn), Some(p)) => (
                     None,
                     Mixer::GatedDeltaNet(DeltaWeights {
@@ -112,7 +152,24 @@ pub fn layer_weights<'a>(
                     head_gate: &x.head_gate.data_r16,
                     window: x.window,
                 }),
+                qwen4: layer.qwen4.as_ref().map(|q| crate::jit::Qwen4LayerWeights {
+                    attn: hyper_weights(&q.attn),
+                    mlp: hyper_weights(&q.mlp),
+                    ple: q.ple.as_ref().map(|p| crate::jit::Qwen4PleWeights {
+                        key: &p.key.data_r16,
+                        value: &p.value.data_r16,
+                        norm_key: &p.norm_key,
+                        norm_query: &p.norm_query,
+                        norm_conv: &p.norm_conv,
+                        conv: &p.conv,
+                    }),
+                    indexer: q.indexer.as_ref().map(|x| crate::jit::Qwen4IndexerWeights {
+                        qk: &x.qk.data_r16,
+                        q_norm: &x.q_norm,
+                        k_norm: &x.k_norm,
+                    }),
+                }),
             }
-        })
-        .collect()
+        }
+    }
 }

@@ -42,6 +42,15 @@ struct Lanes {
     current: usize,
 }
 
+/// A pin (herbert-serve's): the K/V of positions `0..n` as bytes ([`Engine::kv_save`]) and the
+/// DeltaNet states at `n`.
+struct Pinned {
+    kv: Vec<u8>,
+    rec: Recurrence,
+    /// Qwen4's MTP: its K/V of the same positions (empty without it).
+    mtp: Vec<u16>,
+}
+
 /// Rows of [`Cpu::keep_warm`]'s block: few, since each attends to every position
 /// before it.
 const KEEP_WARM_ROWS: usize = 2;
@@ -50,6 +59,12 @@ const KEEP_WARM_TOKEN: u32 = 2;
 
 pub struct Cpu {
     pub engine: Engine,
+    /// The temperature of the request being generated (`Backend::set_temperature`): Qwen4's MTP at
+    /// most up to `Knobs::mtp_max_temp`.
+    temperature: f32,
+    /// `Knobs::mtp_dec_cache`: the time of an ordinary decode step measured by the first adaptive
+    /// request (seconds), then compared without decoding again.
+    dec_step: Option<f64>,
     /// Gemma 4: the state is a K/V cache only, cut back to any position.
     truncates: bool,
     /// The end tokens of `config.json` (`eos_token_id`).
@@ -59,6 +74,8 @@ pub struct Cpu {
     snapshots: Vec<Option<Recurrence>>,
     snapshot_bytes: usize,
     lanes: Lanes,
+    /// Qwen3.5: the pins the server may take (`--pins`), each allocated when taken.
+    pins: Vec<Option<Pinned>>,
     /// Qwen3.5: the DeltaNet states [`Cpu::keep_warm`] puts back, allocated on first use.
     warm: Option<Recurrence>,
     /// A Qwen3 embedding model or reranker read from the last token's hidden state
@@ -67,6 +84,47 @@ pub struct Cpu {
 }
 
 impl Cpu {
+    /// Qwen4's MTP over `max_steps` tokens from `first` (`Engine::generate_mtp_steps`), its line
+    /// `[mtp] greedy` on stderr: (tokens fed, drafts accepted, drafts proposed, seconds).
+    fn mtp_segment(
+        &mut self,
+        first: u32,
+        max_steps: usize,
+        f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
+    ) -> Result<(usize, usize, usize, f64)> {
+        let t = Instant::now();
+        let (fed, st) = self
+            .engine
+            .generate_mtp_steps(first, max_steps, &mut |argmax, logits| {
+                Ok(f(argmax, logits))
+            })
+            .map_err(|e| e.to_string())?;
+        let s = t.elapsed().as_secs_f64();
+        let rate: Vec<String> = st
+            .proposed
+            .iter()
+            .zip(&st.accepted)
+            .map(|(p, a)| format!("{a}/{p} = {:.1} %", 100.0 * *a as f64 / (*p).max(1) as f64))
+            .collect();
+        eprintln!(
+            "[mtp] greedy: {fed} tokens fed in {s:.2} s, {} verifications ({:.2} tokens each), acceptance per draft [{}], {} rollbacks, {} commits; verify {:.2} s, MTP {:.2} s, copies {:.2} s",
+            st.cycles,
+            fed as f64 / st.cycles.max(1) as f64,
+            rate.join(", "),
+            st.rollbacks,
+            st.commits,
+            st.verify_s,
+            st.mtp_s,
+            st.copy_s
+        );
+        Ok((
+            fed,
+            st.accepted.first().copied().unwrap_or(0),
+            st.proposed.first().copied().unwrap_or(0),
+            s,
+        ))
+    }
+
     pub fn new(engine: Engine, truncates: bool, eos: Vec<u32>) -> Cpu {
         let lanes = Lanes {
             stores: Vec::new(),
@@ -82,8 +140,11 @@ impl Cpu {
             snapshots: Vec::new(),
             snapshot_bytes: 0,
             lanes,
+            pins: Vec::new(),
             warm: None,
             head: Head::Lm,
+            temperature: 0.0,
+            dec_step: None,
         }
     }
 
@@ -144,6 +205,12 @@ impl Cpu {
             self.lanes.stores.iter().map(KvLane::byte_size).sum(),
         )
     }
+
+    /// Qwen3.5: room for `pins` pins (herbert-serve's), each allocated when taken (the K/V of its
+    /// positions and one set of DeltaNet states).
+    pub fn pins(&mut self, pins: usize) {
+        self.pins = (0..pins).map(|_| None).collect();
+    }
 }
 
 impl Backend for Cpu {
@@ -157,14 +224,27 @@ impl Backend for Cpu {
         self.engine.reset();
         Ok(())
     }
+    // Qwen4 with its MTP (`--tune mtp.draft=N`): the MTP layer over the prompt's rows too (its
+    // K/V), whatever the request's sampling, so that a later request at temperature 0 finds it.
     fn prefill_until(
         &mut self,
         ids: &[u32],
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>> {
+        if self.engine.mtp_draft() > 0 {
+            return self
+                .engine
+                .prefill_until_mtp(ids, stop)
+                .map_err(|e| e.to_string());
+        }
         self.engine
             .prefill_until(ids, stop)
             .map_err(|e| e.to_string())
+    }
+    // `Engine::prefill_until` asks `stop` before each piece of `stop_rows` rows, counted from the
+    // call's first token.
+    fn prefill_piece(&self) -> usize {
+        self.engine.stop_rows()
     }
     fn generate(
         &mut self,
@@ -172,11 +252,221 @@ impl Backend for Cpu {
         max_steps: usize,
         f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
     ) -> Result<usize> {
+        // `Knobs::mtp_sample`: a sampled request verified by blocks too. `f` (the sampler) is
+        // called once per token kept, in order, on the logits of its row (the same as one
+        // at a time), and a draft is kept only when `f` returns it: the speculative test of
+        // a draft that is one token (accepted with the probability the sampler gives it),
+        // hence the same tokens, draw for draw, as without the drafts.
+        // `Knobs::mtp_max_temp`: only up to that temperature (above it the drafts are drawn too
+        // rarely to pay).
+        if self.engine.mtp_draft() > 0
+            && crate::jit::knobs::knobs().mtp_sample
+            && (self.temperature * 1000.0).round() as u64
+                <= crate::jit::knobs::knobs().mtp_max_temp_milli as u64
+        {
+            return self.generate_greedy(first, max_steps, f);
+        }
+        if self.engine.mtp_draft() > 0 {
+            eprintln!(
+                "[mtp] not greedy (temperature > 0): one token at a time, without the drafts"
+            );
+        }
         self.engine
             .generate(first, max_steps, &mut |argmax, logits| {
                 Ok(f(argmax, logits))
             })
             .map_err(|e| e.to_string())
+    }
+    // Qwen4 with its MTP: the tokens verified by blocks with the MTP's drafts
+    // (`Engine::generate_mtp_steps`), the tokens `f` returns kept (the same as one at a time).
+    fn set_temperature(&mut self, temperature: f32) {
+        self.temperature = temperature;
+    }
+    fn generate_greedy(
+        &mut self,
+        first: u32,
+        max_steps: usize,
+        f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
+    ) -> Result<usize> {
+        if self.engine.mtp_draft() == 0 {
+            return self.generate(first, max_steps, f);
+        }
+        let k = crate::jit::knobs::knobs();
+        if k.mtp_probe == 0 {
+            return self
+                .mtp_segment(first, max_steps, f)
+                .map(|(fed, _, _, _)| fed);
+        }
+        // `Knobs::mtp_probe` (adaptive MTP, by measured time): the request in segments, each one
+        // continuing where the last stopped (its last token, returned by `f` and not fed
+        // yet, is the next one's first). First `mtp_probe` tokens with the drafts, then
+        // `MTP_DECODE_PROBE` one at a time; the faster mode (or, with `mtp_accept_min`, the
+        // drafts when their acceptance reached it) for the next `mtp_reprobe` tokens (the rest with
+        // 0), then again. The tokens are those `f` returns either way.
+        const MTP_DECODE_PROBE: usize = 8;
+        let mut first = first;
+        let mut fed_total = 0usize;
+        let mut ended = false;
+        let mut last: Option<u32> = None;
+        let mut wrap = |argmax: u32,
+                        logits: &[u16],
+                        last: &mut Option<u32>,
+                        ended: &mut bool|
+         -> Option<u32> {
+            let r = f(argmax, logits);
+            match r {
+                Some(t) => *last = Some(t),
+                None => *ended = true,
+            }
+            r
+        };
+        let mut decisions: Vec<String> = Vec::new();
+        // `Knobs::mtp_inline`, once the ordinary step is known (`dec_step`): one segment with the
+        // drafts, timed every `mtp_probe` tokens over the last window; the drafts stop (the
+        // token `f` gave kept for the next segment, as at a segment's end) when that window
+        // is slower than the ordinary step, and the rest goes one at a time (`mtp_reprobe`
+        // tokens before the drafts again, all of them with 0). Nothing restarts while the drafts
+        // win.
+        if k.mtp_inline > 0 {
+            if let Some(t_dec) = self.dec_step {
+                while fed_total < max_steps && !ended {
+                    let mut switch = false;
+                    let mut count = 0usize;
+                    let mut mark = Instant::now();
+                    let start = mark;
+                    let mut slow = 0usize;
+                    let mut window: Vec<String> = Vec::new();
+                    let n = max_steps - fed_total;
+                    let (fed, _, _, _) = self.mtp_segment(first, n, &mut |a, l| {
+                        let r = wrap(a, l, &mut last, &mut ended);
+                        if r.is_some() {
+                            count += 1;
+                            if count % k.mtp_probe == 0 {
+                                let t = mark.elapsed().as_secs_f64() / k.mtp_probe as f64;
+                                let mean = start.elapsed().as_secs_f64() / count as f64;
+                                mark = Instant::now();
+                                window.push(format!("{:.1}", t * 1e3));
+                                slow = if t > t_dec { slow + 1 } else { 0 };
+                                // `Knobs::mtp_min`: never before that many tokens of the request.
+                                let stop = fed_total + count >= k.mtp_min
+                                    && match k.mtp_inline {
+                                        2 => mean > t_dec,
+                                        3 => slow >= 2,
+                                        _ => t > t_dec,
+                                    };
+                                if stop {
+                                    switch = true;
+                                    return None;
+                                }
+                            }
+                        }
+                        r
+                    })?;
+                    fed_total += fed;
+                    decisions.push(format!(
+                        "windows [{}] / {:.1} ms → {}",
+                        window.join(" "),
+                        t_dec * 1e3,
+                        if switch { "decode" } else { "MTP" }
+                    ));
+                    if ended || fed_total >= max_steps || !switch {
+                        break;
+                    }
+                    first = last
+                        .take()
+                        .ok_or("mtp_inline: no token after the segment")?;
+                    let n = if k.mtp_reprobe == 0 {
+                        max_steps - fed_total
+                    } else {
+                        k.mtp_reprobe.min(max_steps - fed_total)
+                    };
+                    let fed = self
+                        .engine
+                        .generate(first, n, &mut |a, l| Ok(wrap(a, l, &mut last, &mut ended)))
+                        .map_err(|e| e.to_string())?;
+                    fed_total += fed;
+                    if ended || fed_total >= max_steps {
+                        break;
+                    }
+                    first = last
+                        .take()
+                        .ok_or("mtp_inline: no token after the decode segment")?;
+                }
+                eprintln!(
+                    "[mtp] inline: {fed_total} tokens, decisions [{}]",
+                    decisions.join(", ")
+                );
+                return Ok(fed_total);
+            }
+        }
+        while fed_total < max_steps && !ended {
+            // Probe with the drafts.
+            let n = k.mtp_probe.min(max_steps - fed_total);
+            let t0 = Instant::now();
+            let (fed, accepted, proposed, _) =
+                self.mtp_segment(first, n, &mut |a, l| wrap(a, l, &mut last, &mut ended))?;
+            let t_mtp = t0.elapsed().as_secs_f64() / fed.max(1) as f64;
+            fed_total += fed;
+            if ended || fed_total >= max_steps {
+                break;
+            }
+            first = last.take().ok_or("mtp_probe: no token after the segment")?;
+            let rate = 100 * accepted / proposed.max(1);
+            let mtp_on = if k.mtp_accept_min > 0 {
+                rate >= k.mtp_accept_min
+            } else if let Some(t_dec) = self.dec_step.filter(|_| k.mtp_dec_cache) {
+                decisions.push(format!("{:.1}/{:.1} ms (kept)", t_mtp * 1e3, t_dec * 1e3));
+                t_mtp < t_dec
+            } else {
+                // Probe one at a time.
+                let n = MTP_DECODE_PROBE.min(max_steps - fed_total);
+                let t0 = Instant::now();
+                let fed = self
+                    .engine
+                    .generate(first, n, &mut |a, l| Ok(wrap(a, l, &mut last, &mut ended)))
+                    .map_err(|e| e.to_string())?;
+                let t_dec = t0.elapsed().as_secs_f64() / fed.max(1) as f64;
+                fed_total += fed;
+                if ended || fed_total >= max_steps {
+                    break;
+                }
+                first = last
+                    .take()
+                    .ok_or("mtp_probe: no token after the decode probe")?;
+                if fed == n {
+                    self.dec_step = Some(t_dec);
+                }
+                decisions.push(format!("{:.1}/{:.1} ms", t_mtp * 1e3, t_dec * 1e3));
+                t_mtp < t_dec
+            };
+            decisions.push(format!(
+                "{rate} % → {}",
+                if mtp_on { "MTP" } else { "decode" }
+            ));
+            let n = if k.mtp_reprobe == 0 {
+                max_steps - fed_total
+            } else {
+                k.mtp_reprobe.min(max_steps - fed_total)
+            };
+            let fed = if mtp_on {
+                self.mtp_segment(first, n, &mut |a, l| wrap(a, l, &mut last, &mut ended))?
+                    .0
+            } else {
+                self.engine
+                    .generate(first, n, &mut |a, l| Ok(wrap(a, l, &mut last, &mut ended)))
+                    .map_err(|e| e.to_string())?
+            };
+            fed_total += fed;
+            if ended || fed_total >= max_steps {
+                break;
+            }
+            first = last.take().ok_or("mtp_probe: no token after the segment")?;
+        }
+        eprintln!(
+            "[mtp] adaptive: {fed_total} tokens, decisions [{}]",
+            decisions.join(", ")
+        );
+        Ok(fed_total)
     }
     fn logits(&self) -> &[u16] {
         self.engine.logits()
@@ -378,6 +668,43 @@ impl Backend for Cpu {
             .and_then(Option::as_ref)
             .ok_or_else(|| format!("snapshot {slot} was never taken"))?;
         self.engine.recurrence_restore(r).map_err(|e| e.to_string())
+    }
+    fn pin_slots(&self) -> usize {
+        self.pins.len()
+    }
+    // The K/V of the positions held read out (a copy, allocated each time), the DeltaNet states
+    // into the pin's own `Recurrence` (allocated the first time).
+    fn pin(&mut self, slot: usize) -> Result<usize> {
+        let n = self.pins.len();
+        let e = |e: crate::core::error::HerbertError| e.to_string();
+        let kv = self.engine.kv_save(self.engine.pos()).map_err(e)?;
+        let p = self
+            .pins
+            .get_mut(slot)
+            .ok_or_else(|| format!("pin {slot} of {n}"))?;
+        let mut rec = match p.take() {
+            Some(old) => old.rec,
+            None => self.engine.recurrence_reserve(),
+        };
+        self.engine.recurrence_take(&mut rec).map_err(e)?;
+        let mtp = self.engine.mtp_kv_save(self.engine.pos());
+        let bytes = kv.len() + 2 * mtp.len() + self.snapshot_bytes;
+        let p = &mut self.pins[slot];
+        *p = Some(Pinned { kv, rec, mtp });
+        Ok(bytes)
+    }
+    fn unpin(&mut self, slot: usize) -> Result<usize> {
+        let e = |e: crate::core::error::HerbertError| e.to_string();
+        let p = self
+            .pins
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("pin {slot} was never taken"))?;
+        self.engine.kv_put(p.rec.pos(), &p.kv).map_err(e)?;
+        if !p.mtp.is_empty() {
+            self.engine.mtp_kv_put(p.rec.pos(), &p.mtp);
+        }
+        self.engine.recurrence_restore(&p.rec).map_err(e)
     }
     fn lanes(&self) -> usize {
         self.lanes.held.len()

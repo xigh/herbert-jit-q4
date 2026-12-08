@@ -108,6 +108,13 @@ pub trait Backend: 'static {
     /// fed, [`Backend::pos`]).
     fn prefill_until(&mut self, ids: &[u32], stop: &mut dyn FnMut() -> bool)
         -> Result<Option<u32>>;
+    /// The tokens [`Backend::prefill_until`] feeds between two questions to `stop` (its pieces,
+    /// counted from the first token of the call), 0 when the engine does not say: the prompt's
+    /// progress (`return_progress`) then goes out at the start and at the end of each call
+    /// only.
+    fn prefill_piece(&self) -> usize {
+        0
+    }
     /// From `first` (fed first), up to `max_steps` tokens: `f` gets the greedy token and the logits
     /// of each step and returns the token to feed, or `None` to end. Returns how many tokens
     /// were fed.
@@ -117,6 +124,24 @@ pub trait Backend: 'static {
         max_steps: usize,
         f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
     ) -> Result<usize>;
+    /// [`Backend::generate`] for a request at temperature 0 (its tokens still those `f` returns: a
+    /// constraint or a penalty may move them off the greedy one): an engine may verify several
+    /// tokens at once there (herbert-jit-q4's MTP for Qwen4). The same contract;
+    /// [`Backend::generate`] by default.
+    fn generate_greedy(
+        &mut self,
+        first: u32,
+        max_steps: usize,
+        f: &mut dyn FnMut(u32, &[u16]) -> Option<u32>,
+    ) -> Result<usize> {
+        self.generate(first, max_steps, f)
+    }
+    /// The temperature of the request about to be generated (before [`Backend::generate`]); an
+    /// engine may choose how it verifies by it (herbert-jit-q4's MTP for Qwen4,
+    /// `mtp.max_temp`). Nothing by default.
+    fn set_temperature(&mut self, temperature: f32) {
+        let _ = temperature;
+    }
     /// The logits of the last token fed, in the engine's 16-bit format (`herbert_chat::half16`).
     fn logits(&self) -> &[u16];
 
@@ -335,6 +360,22 @@ pub trait Backend: 'static {
     /// position it stands for.
     fn restore(&mut self, _slot: usize) -> Result<usize> {
         Err("no snapshots".into())
+    }
+    /// Pins: whole states (the K/V of their positions and the state that cannot be cut back) kept
+    /// apart from the lanes, so that a stable prefix (tools and system) survives what the lanes
+    /// go through. 0 without.
+    fn pin_slots(&self) -> usize {
+        0
+    }
+    /// The live state (its K/V up to the current position, the state that cannot be cut back)
+    /// copied into pin `slot`: the bytes it holds.
+    fn pin(&mut self, _slot: usize) -> Result<usize> {
+        Err("no pins".into())
+    }
+    /// Pin `slot` back into the live state, over the current lane's first positions: the position
+    /// it stands for.
+    fn unpin(&mut self, _slot: usize) -> Result<usize> {
+        Err("no pins".into())
     }
     /// The K/V caches the engine holds, each a conversation's ("lanes"): two conversations that
     /// alternate (an agent's side requests and its conversation) each keep their positions,

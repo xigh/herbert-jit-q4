@@ -27,8 +27,9 @@ pub struct Tuning {
     pub prefill_workers: Option<usize>,
     /// Participants of the decode; `None` = every worker of the pool. By
     /// default sixteen on a Mac with more than sixteen performance cores,
-    /// the whole pool elsewhere (`cpu_detection::default_decode_workers`:
-    /// M3 Ultra, pool of 20, 27.37 → 27.69 tokens/s).
+    /// eight on x86-64, the whole pool elsewhere (`cpu_detection::default_decode_workers`:
+    /// M3 Ultra, pool of 20, 27.37 → 27.69 tokens/s; Ryzen 9 9900X, pool of 12, Qwen4 18.29 →
+    /// 18.48).
     pub decode_workers: Option<usize>,
     /// Pauses before a hybrid participant sleeps.
     pub hybrid_spin: u32,
@@ -43,6 +44,11 @@ pub struct Tuning {
     /// A mixture-of-experts model prefills one row at a time, as it decodes (the rows of a block
     /// are grouped by expert otherwise, on x86-64).
     pub moe_row_prefill: bool,
+    /// Qwen4: where its n-gram rows come from (`--tune ple.ngram=auto|bf16|int8|PATH`,
+    /// `jit::qwen4::open_tables`): the Q4 table `ngram_q4b32.bin`, else the int8 table
+    /// `ngram_int8.bin`, of the model's directory, the first that matches the checkpoint
+    /// (`""`, auto), the bf16 shards, that table demanded, or the table at PATH.
+    pub ple_ngram: String,
 }
 
 impl Default for Tuning {
@@ -58,6 +64,7 @@ impl Default for Tuning {
             kernels: Knobs::default(),
             pool: PoolSettings::default(),
             moe_row_prefill: false,
+            ple_ngram: String::new(),
         }
     }
 }

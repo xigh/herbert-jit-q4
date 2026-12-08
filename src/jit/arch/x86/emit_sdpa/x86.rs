@@ -12,11 +12,13 @@ use iced_x86::IcedError;
 mod assembly;
 mod base;
 mod decode;
+mod grouped;
 mod prefill;
 
 // The TWO entry points of the x86 tier, re-published as-is: this is the only
 // surface that the rest of the generator knows.
-pub use base::{emit_sdpa, emit_sdpa_prefill};
+pub use base::{emit_sdpa, emit_sdpa_indexed, emit_sdpa_prefill};
+pub use grouped::emit_sdpa_indexed_grouped;
 
 // The rest only flows BETWEEN the four sub-modules, which reach it through
 // `use super::*`. Plain `use` and not `pub(super) use`: only `base` has

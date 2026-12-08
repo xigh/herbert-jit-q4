@@ -2,6 +2,8 @@
 //! elementwise, SDPA and GatedDeltaNet emitters, their register tables, and
 //! the generated nodes of the execution plan.
 
+#[cfg(test)]
+mod band_tests;
 pub mod emit;
 pub mod emit_conv;
 pub mod emit_elem;
@@ -19,6 +21,16 @@ pub mod gemm_int8_sse42;
 mod int8_tests;
 #[cfg(test)]
 mod moe_tests;
+#[cfg(test)]
+mod ngram_tests;
+#[cfg(test)]
+mod qsa_tests;
+#[cfg(test)]
+mod qwen4_rows_tests;
+#[cfg(test)]
+mod qwen4_simd_tests;
+#[cfg(test)]
+mod qwen4_tests;
 pub mod regs;
 #[cfg(test)]
 mod sdpa_avx2_tests;
@@ -108,6 +120,7 @@ impl Target for X86 {
         let mut neon = crate::jit::knobs::knobs().neon;
         if crate::jit::int8::gemm(shape.n, shape.k) {
             neon.w_q4 = crate::jit::int8::q4_for(shape.n);
+            neon.q4_s16 = crate::jit::int8::q4_s16(shape.n, shape.k);
             let max_rows = if neon.w_sse42 {
                 gemm_int8_sse42::MAX_ROWS
             } else {
@@ -134,6 +147,7 @@ impl Target for X86 {
         let mut neon = crate::jit::knobs::knobs().neon;
         neon.w_int8 = false;
         neon.w_q4 = false;
+        neon.q4_s16 = 0;
         crate::jit::emit::GemmPlan {
             tile: Self::gemm_tile(shape),
             opts: crate::jit::emit::KernelOptions {
@@ -248,14 +262,10 @@ impl KernelSet for X86 {
         kernels::embedding()
     }
     fn argmax_slices() -> Kernel {
-        Err(ExecutionError(
-            "the sliced argmax is an AArch64 and RISC-V node".into(),
-        ))
+        kernels::argmax_slices()
     }
     fn argmax_merge() -> Kernel {
-        Err(ExecutionError(
-            "the sliced argmax is an AArch64 and RISC-V node".into(),
-        ))
+        kernels::argmax_merge()
     }
     fn argmax_bf16() -> Kernel {
         kernels::argmax_bf16()
@@ -274,16 +284,31 @@ impl KernelSet for X86 {
     ) -> Kernel {
         transforms::norm_rope(norm, rope, heads, stride)
     }
-    fn bf16_multi_tile_selector(_parts: &[&crate::jit::compile::CompiledGemm]) -> Kernel {
-        Err(ExecutionError(
-            "fused projection nodes are AArch64 nodes".into(),
-        ))
+    fn bf16_multi_tile_selector(parts: &[&crate::jit::compile::CompiledGemm]) -> Kernel {
+        execution::bf16::multi_tile_selector(parts, false, 0)
+    }
+    fn with_prefetch(
+        inner: GeneratedKernel,
+        inner_tasks: usize,
+        ranges: &[(u64, usize, usize)],
+    ) -> Kernel {
+        execution::bf16::with_prefetch(&inner.bytes, inner_tasks, ranges)
+    }
+    fn bf16_multi_tile_selector_with(
+        parts: &[&crate::jit::compile::CompiledGemm],
+        one_row: bool,
+        prefetch_tasks: usize,
+    ) -> Kernel {
+        execution::bf16::multi_tile_selector(parts, one_row, prefetch_tasks)
     }
     fn bf16_tile_selector(gemm: &crate::jit::compile::CompiledGemm) -> Kernel {
         bf16::tile_selector(gemm)
     }
     fn int8_quantize(k: usize) -> Kernel {
         execution::int8::quantize(k)
+    }
+    fn int8_quantize_chunks(k: usize, chunks: usize) -> Kernel {
+        execution::int8::quantize_chunks(k, chunks)
     }
     fn moe_route(experts: usize, top_k: usize) -> Kernel {
         execution::moe::route(experts, top_k)
@@ -293,6 +318,12 @@ impl KernelSet for X86 {
     }
     fn moe_route_rows(spec: crate::jit::execution::abi::RouteRowsSpec) -> Kernel {
         execution::moe::route_rows(spec)
+    }
+    fn moe_route_rows_part(
+        spec: crate::jit::execution::abi::RouteRowsSpec,
+        part: crate::jit::execution::abi::RoutePart,
+    ) -> Kernel {
+        execution::moe::route_rows_part(spec, part)
     }
     fn moe_combine_rows(dim: usize, top_k: usize) -> Kernel {
         execution::moe::combine_rows(dim, top_k)
@@ -306,6 +337,9 @@ impl KernelSet for X86 {
     }
     fn moe_qwen_out(dim: usize, top_k: usize) -> Kernel {
         execution::moe::qwen_out(dim, top_k)
+    }
+    fn moe_qwen_out_chunks(dim: usize, top_k: usize, chunks: usize) -> Kernel {
+        execution::moe::qwen_out_chunks(dim, top_k, chunks)
     }
     fn attention_tile_selector(
         sdpa: &crate::jit::sdpa::CompiledSdpa,
@@ -366,5 +400,93 @@ impl KernelSet for X86 {
     }
     fn head_gate(heads: usize, head_dim: usize) -> Kernel {
         execution::short_conv::head_gate(heads, head_dim)
+    }
+    fn delta_normed_gate_sigmoid(dim: usize) -> Kernel {
+        delta::normed_gate_with(dim, None, true, true)
+    }
+    fn qwen4_hc_norm(h: usize) -> Kernel {
+        execution::qwen4::hc_norm_with(h, crate::jit::knobs::qwen4_simd())
+    }
+    fn qwen4_hc_act(count: usize) -> Kernel {
+        execution::qwen4::hc_act_with(count, true, crate::jit::knobs::qwen4_simd())
+    }
+    fn qwen4_hc_act_quant(count: usize) -> Kernel {
+        execution::qwen4::hc_act_quant(count)
+    }
+    fn qwen4_hc_mix(hc: usize, h: usize, count: usize) -> Kernel {
+        execution::qwen4::hc_mix_with(hc, h, count, true, crate::jit::knobs::qwen4_simd())
+    }
+    fn qwen4_hc_init(h: usize) -> Kernel {
+        execution::qwen4::hc_init(h)
+    }
+    fn qwen4_hc_inject(h: usize, zero_len: usize) -> Kernel {
+        execution::qwen4::hc_inject_with(h, zero_len, true, crate::jit::knobs::qwen4_simd())
+    }
+    fn qwen4_ple(hc: usize, h: usize, taps: usize, dilation: usize, eps: f32) -> Kernel {
+        execution::qwen4::ple(hc, h, taps, dilation, eps, true)
+    }
+    fn qwen4_ngram_gather(spec: crate::jit::execution::abi::Qwen4NgramSpec) -> Kernel {
+        execution::ngram::gather(spec)
+    }
+    fn qwen4_ngram_advance(spec: crate::jit::execution::abi::Qwen4NgramSpec) -> Kernel {
+        execution::ngram::advance(spec)
+    }
+    fn qwen4_qsa(
+        kind: crate::jit::execution::abi::QsaKernel,
+        spec: crate::jit::execution::abi::QsaSpec,
+    ) -> Kernel {
+        execution::qsa::qsa(kind, spec)
+    }
+    fn qwen4_up_mix(gemm: &crate::jit::compile::CompiledGemm, hc: usize, h: usize) -> Kernel {
+        execution::qwen4::up_mix(gemm, hc, h)
+    }
+    fn qwen4_rows(kind: crate::jit::execution::abi::Qwen4Rows) -> Kernel {
+        execution::qwen4::rows_with(kind, true, crate::jit::knobs::qwen4_simd())
+    }
+    fn qwen4_qsa_rows(
+        kind: crate::jit::execution::abi::QsaRows,
+        spec: crate::jit::execution::abi::QsaSpec,
+    ) -> Kernel {
+        execution::qsa::qsa_rows(kind, spec)
+    }
+    fn qwen4_qsa_rows_attention(
+        sdpa: &crate::jit::sdpa::CompiledSdpa,
+        spec: crate::jit::execution::abi::QsaRowsAttentionSpec,
+    ) -> Kernel {
+        let head = execution::attention::head_kernel(sdpa)?;
+        // `Knobs::qsa_indexed`: the same head reading the selected rows by index (the Chained form
+        // only).
+        let indexed = if crate::jit::knobs::knobs().qsa_indexed
+            && crate::jit::gemm::is_supported()
+            && sdpa.spec().form == crate::jit::ir::SdpaForm::Chained
+        {
+            Some(
+                emit_sdpa::emit_sdpa_indexed(&sdpa.spec())
+                    .map_err(|e| ExecutionError(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        // `Knobs::qsa_group`: the query heads of a K/V head in one call sharing the rows' reads
+        // (`emit_sdpa_indexed_grouped`).
+        let gqa = spec.heads / spec.kv_heads.max(1);
+        let grouped = if indexed.is_some() && crate::jit::knobs::knobs().qsa_group && gqa > 1 {
+            emit_sdpa::emit_sdpa_indexed_grouped(
+                &sdpa.spec(),
+                gqa,
+                spec.q_head * 2,
+                spec.head_dim * 2,
+                spec.selected.next_multiple_of(16) + 16,
+            )
+            .ok()
+        } else {
+            None
+        };
+        execution::qsa::qsa_rows_attention(
+            &head.bytes,
+            indexed.as_deref(),
+            grouped.as_deref(),
+            spec,
+        )
     }
 }

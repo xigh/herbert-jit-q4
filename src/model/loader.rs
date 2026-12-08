@@ -294,12 +294,74 @@ enum Kind {
         expert: usize,
         field: &'static str,
     },
+    /// Qwen4: a layer's matrix of a few rows (`block_inject_weight`, `[hc, hc · hidden]`),
+    /// zero-padded to sixteen rows before it is packed.
+    PaddedMatrix {
+        layer: usize,
+        field: &'static str,
+    },
+    /// Qwen4: the model's last mixer of the streams (`hyper_connection_mixer`), its norm and its
+    /// two matrices.
+    GlobalBf16 {
+        field: &'static str,
+    },
+    GlobalMatrix {
+        field: &'static str,
+    },
     Skipped,
 }
 
 /// The tensor names of a Qwen3.5 text checkpoint. The prefix varies with the
 /// packaging (`model.`, `model.language_model.`, `language_model.model.`).
-fn classify(name: &str) -> Kind {
+fn classify(name: &str, mtp_layer: Option<usize>) -> Kind {
+    // Qwen4's MTP (`--tune mtp.draft=N`): its layer as layer `mtp_layer` (after the model's), its
+    // other tensors as globals; skipped otherwise.
+    if let (Some(base), Some(rest)) = (mtp_layer, name.strip_prefix("mtp.")) {
+        match rest {
+            "fc_embedding.weight" => {
+                return Kind::GlobalMatrix {
+                    field: "mtp_fc_embedding",
+                }
+            }
+            "fc_hidden.weight" => {
+                return Kind::GlobalMatrix {
+                    field: "mtp_fc_hidden",
+                }
+            }
+            "pre_fc_norm_embedding.weight" => {
+                return Kind::GlobalBf16 {
+                    field: "mtp_norm_embedding",
+                }
+            }
+            "pre_fc_norm_hidden.weight" => {
+                return Kind::GlobalBf16 {
+                    field: "mtp_norm_hidden",
+                }
+            }
+            "hyper_connection_mixer.hc_norm.weight" => {
+                return Kind::GlobalBf16 {
+                    field: "mtp_mixer_norm",
+                }
+            }
+            "hyper_connection_mixer.input_mix_weight_down.weight" => {
+                return Kind::GlobalMatrix {
+                    field: "mtp_mixer_down",
+                }
+            }
+            "hyper_connection_mixer.input_mix_weight_up.weight" => {
+                return Kind::GlobalMatrix {
+                    field: "mtp_mixer_up",
+                }
+            }
+            _ => {}
+        }
+        if let Some((index, field)) = rest.strip_prefix("layers.").and_then(|r| r.split_once('.')) {
+            if let Ok(i) = index.parse::<usize>() {
+                return classify(&format!("model.layers.{}.{field}", base + i), None);
+            }
+        }
+        return Kind::Skipped;
+    }
     // Ministral 3 (`mistral3`) keeps its head under the text model's prefix.
     if name == "language_model.lm_head.weight" {
         return Kind::LmHead;
@@ -323,6 +385,22 @@ fn classify(name: &str) -> Kind {
         // LFM2: the final norm is named after the embedding.
         "model.embedding_norm.weight" => return Kind::FinalNorm,
         "lm_head.weight" => return Kind::LmHead,
+        // Qwen4's last mixer of the residual streams, which feeds the head.
+        "model.hyper_connection_mixer.hc_norm.weight" => {
+            return Kind::GlobalBf16 {
+                field: "hc_mixer_norm",
+            }
+        }
+        "model.hyper_connection_mixer.input_mix_weight_down.weight" => {
+            return Kind::GlobalMatrix {
+                field: "hc_mixer_down",
+            }
+        }
+        "model.hyper_connection_mixer.input_mix_weight_up.weight" => {
+            return Kind::GlobalMatrix {
+                field: "hc_mixer_up",
+            }
+        }
         _ => {}
     }
     let Some(rest) = name.strip_prefix("model.layers.") else {
@@ -499,6 +577,77 @@ fn classify(name: &str) -> Kind {
         "linear_attn.norm.weight" => Kind::Bf16 {
             layer,
             field: "norm",
+        },
+        // Qwen4: the gated mixers of the streams before the mixer and the MLP, and the PLE (its
+        // n-gram table and its hash tables are read on the host, `jit::qwen4`), the QSA
+        // indexer of the attention layers.
+        "attn_hyper_connection.hc_norm.weight" => Kind::Bf16 {
+            layer,
+            field: "attn_hc_norm",
+        },
+        "attn_hyper_connection.input_mix_weight_down.weight" => Kind::Matrix {
+            layer,
+            field: "attn_hc_down",
+        },
+        "attn_hyper_connection.input_mix_weight_up.weight" => Kind::Matrix {
+            layer,
+            field: "attn_hc_up",
+        },
+        "attn_hyper_connection.block_inject_weight.weight" => Kind::PaddedMatrix {
+            layer,
+            field: "attn_hc_inject",
+        },
+        "mlp_hyper_connection.hc_norm.weight" => Kind::Bf16 {
+            layer,
+            field: "mlp_hc_norm",
+        },
+        "mlp_hyper_connection.input_mix_weight_down.weight" => Kind::Matrix {
+            layer,
+            field: "mlp_hc_down",
+        },
+        "mlp_hyper_connection.input_mix_weight_up.weight" => Kind::Matrix {
+            layer,
+            field: "mlp_hc_up",
+        },
+        "mlp_hyper_connection.block_inject_weight.weight" => Kind::PaddedMatrix {
+            layer,
+            field: "mlp_hc_inject",
+        },
+        "ple.key_proj.weight" => Kind::Matrix {
+            layer,
+            field: "ple_key",
+        },
+        "ple.value_proj.weight" => Kind::Matrix {
+            layer,
+            field: "ple_value",
+        },
+        "ple.norm_key.weight" => Kind::Bf16 {
+            layer,
+            field: "ple_norm_key",
+        },
+        "ple.norm_query.weight" => Kind::Bf16 {
+            layer,
+            field: "ple_norm_query",
+        },
+        "ple.norm_conv.weight" => Kind::Bf16 {
+            layer,
+            field: "ple_norm_conv",
+        },
+        "ple.conv1d.weight" => Kind::F32 {
+            layer,
+            field: "ple_conv",
+        },
+        "self_attn.indexer.index_qk_proj.weight" => Kind::Matrix {
+            layer,
+            field: "idx_qk",
+        },
+        "self_attn.indexer.q_layernorm.weight" => Kind::Bf16 {
+            layer,
+            field: "idx_q_norm",
+        },
+        "self_attn.indexer.k_layernorm.weight" => Kind::Bf16 {
+            layer,
+            field: "idx_k_norm",
         },
         // Granite 4 (`granitemoehybrid`): Mamba2, whose `in_proj` the loader splits, and the shared
         // MLP, whose `input_linear` is `[gate; up]`.
@@ -718,6 +867,14 @@ enum Loaded {
     Expert {
         layer: usize,
         expert: usize,
+        field: &'static str,
+        weight: PackedBf16R16Weight,
+    },
+    GlobalBf16 {
+        field: &'static str,
+        data: Vec<BF16>,
+    },
+    GlobalMatrix {
         field: &'static str,
         weight: PackedBf16R16Weight,
     },
@@ -1121,9 +1278,25 @@ impl PartialLayer {
             v.extend_from_slice(&b);
             Ok(AVec::from_vec(v))
         };
-        let input_layernorm = layer_norm("input_layernorm", "input_layernorm_bias")?;
-        let post_attention_layernorm =
-            layer_norm("post_attention_layernorm", "post_attention_layernorm_bias")?;
+        // Qwen4: no pre-norms, the gated mixers of the streams stand for them.
+        let (input_layernorm, post_attention_layernorm) = if config.qwen4.is_some() {
+            (AVec::from_vec(Vec::new()), AVec::from_vec(Vec::new()))
+        } else {
+            (
+                layer_norm("input_layernorm", "input_layernorm_bias")?,
+                layer_norm("post_attention_layernorm", "post_attention_layernorm_bias")?,
+            )
+        };
+        let qwen4 = match &config.qwen4 {
+            Some(q) => Some(self.take_qwen4(
+                layer,
+                q,
+                config.hidden_size,
+                config.layer_types.get(layer)
+                    == Some(&crate::core::config::LayerType::FullAttention),
+            )?),
+            None => None,
+        };
         Ok(DecoderLayer {
             lfm3,
             input_layernorm,
@@ -1138,6 +1311,143 @@ impl PartialLayer {
             },
             gemma: None,
             qwen_moe,
+            qwen4,
+        })
+    }
+
+    /// Qwen4: a gated mixer of the streams, its fields `{which}_hc_norm`, `_hc_down`, `_hc_inject`
+    /// (with `inject`) and `_hc_up` (`hc_mixer_norm`, `_down`, `_up` for the model's last one).
+    fn take_hyper(
+        &mut self,
+        layer: usize,
+        which: &str,
+        q: &crate::core::config::Qwen4Config,
+        hidden: usize,
+        inject: bool,
+    ) -> Result<crate::model::Hyper> {
+        let key = |f: &str| -> &'static str {
+            match (which, f) {
+                ("attn", "norm") => "attn_hc_norm",
+                ("attn", "down") => "attn_hc_down",
+                ("attn", "up") => "attn_hc_up",
+                ("attn", "inject") => "attn_hc_inject",
+                ("mlp", "norm") => "mlp_hc_norm",
+                ("mlp", "down") => "mlp_hc_down",
+                ("mlp", "up") => "mlp_hc_up",
+                ("mlp", "inject") => "mlp_hc_inject",
+                ("mtp", "norm") => "mtp_mixer_norm",
+                ("mtp", "down") => "mtp_mixer_down",
+                ("mtp", "up") => "mtp_mixer_up",
+                (_, "norm") => "hc_mixer_norm",
+                (_, "down") => "hc_mixer_down",
+                _ => "hc_mixer_up",
+            }
+        };
+        let hh = q.hc * hidden;
+        let norm = self.take_bf16(layer, key("norm"))?;
+        let down = self.take_matrix(layer, key("down"))?;
+        let up = self.take_matrix(layer, key("up"))?;
+        let inject = if inject {
+            Some(self.take_matrix(layer, key("inject"))?)
+        } else {
+            None
+        };
+        // `Knobs::qwen4_inject_q4`: `[down; inject]`, one projection of `lowrank + 16` rows
+        // (`schedule/qwen4.rs`).
+        let down = match &inject {
+            Some(i) if crate::jit::knobs::qwen4_inject_q4() => {
+                if down.n != q.lowrank || i.n != 16 {
+                    return Err(HerbertError::ModelLoad(format!(
+                        "layer {layer}: the {which} mixer's down and injection cannot be stacked"
+                    )));
+                }
+                crate::model::PackedBf16R16Weight::stack_int8(&down, i)?
+            }
+            _ => down,
+        };
+        let stacked = inject.is_some() && crate::jit::knobs::qwen4_inject_q4();
+        let down_n = if stacked { q.lowrank + 16 } else { q.lowrank };
+        if norm.len() != hh
+            || down.n != down_n
+            || down.k != hh
+            || up.n != hh
+            || up.k != q.lowrank
+            || inject
+                .as_ref()
+                .is_some_and(|i| i.n != q.hc.next_multiple_of(16) || i.k != hh)
+        {
+            return Err(HerbertError::ModelLoad(format!("layer {layer}: the {which} mixer of the streams is not [{}, {hh}] / [{hh}, {}] / [{}, {hh}]", q.lowrank, q.lowrank, q.hc)));
+        }
+        Ok(crate::model::Hyper {
+            norm,
+            down,
+            inject,
+            up,
+        })
+    }
+
+    /// Qwen4: the layer's two mixers of the streams and its PLE (on `ple_layers`).
+    fn take_qwen4(
+        &mut self,
+        layer: usize,
+        q: &crate::core::config::Qwen4Config,
+        hidden: usize,
+        config_is_attention: bool,
+    ) -> Result<crate::model::Qwen4Layer> {
+        let attn = self.take_hyper(layer, "attn", q, hidden, true)?;
+        let mlp = self.take_hyper(layer, "mlp", q, hidden, true)?;
+        let ple = if q.ple_layers.contains(&layer) {
+            let hh = q.hc * hidden;
+            let p = crate::model::Qwen4Ple {
+                key: self.take_matrix(layer, "ple_key")?,
+                value: self.take_matrix(layer, "ple_value")?,
+                norm_key: self.take_bf16(layer, "ple_norm_key")?,
+                norm_query: self.take_bf16(layer, "ple_norm_query")?,
+                norm_conv: self.take_bf16(layer, "ple_norm_conv")?,
+                conv: self.take_f32(layer, "ple_conv")?,
+            };
+            if p.key.n != hh
+                || p.key.k != q.ple_dim
+                || p.value.n != hidden
+                || p.value.k != q.ple_dim
+                || p.norm_key.len() != hh
+                || p.norm_query.len() != hh
+                || p.norm_conv.len() != hh
+                || p.conv.len() != hh * q.ple_conv
+            {
+                return Err(HerbertError::ModelLoad(format!(
+                    "layer {layer}: PLE tensors of unexpected shapes"
+                )));
+            }
+            Some(p)
+        } else {
+            None
+        };
+        // The QSA indexer of an attention layer.
+        let indexer = if config_is_attention {
+            let x = crate::model::Qwen4Indexer {
+                qk: self.take_matrix(layer, "idx_qk")?,
+                q_norm: self.take_bf16(layer, "idx_q_norm")?,
+                k_norm: self.take_bf16(layer, "idx_k_norm")?,
+            };
+            if x.qk.n != (q.idx_heads + q.idx_kv_heads) * q.idx_dim
+                || x.qk.k != hidden
+                || x.q_norm.len() != q.idx_dim
+                || x.k_norm.len() != q.idx_dim
+            {
+                return Err(HerbertError::ModelLoad(format!(
+                    "layer {layer}: QSA indexer tensors of unexpected shapes"
+                )));
+            }
+            Some(x)
+        } else {
+            None
+        };
+        Ok(crate::model::Qwen4Layer {
+            attn,
+            mlp,
+            ple,
+            indexer,
         })
     }
 }
@@ -1165,10 +1475,13 @@ pub fn load_model(
                 weight_map: HashMap<String, String>,
             }
             let index: Index = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+            // Qwen4's n-gram rows are read apart (`jit::qwen4::Ngram`): a shard that holds nothing
+            // else is not opened (with the int8 table, it need not be there).
             let names: HashSet<String> = index
                 .weight_map
-                .values()
-                .map(|s| shard_file_name(s).to_string())
+                .iter()
+                .filter(|(t, _)| !t.contains(".ngram_embedding."))
+                .map(|(_, s)| shard_file_name(s).to_string())
                 .collect();
             let mut shards: Vec<String> = names.into_iter().collect();
             shards.sort();
@@ -1186,9 +1499,19 @@ pub fn load_model(
     let mut final_norm: Option<Vec<BF16>> = None;
     let mut final_norm_bias: Option<Vec<BF16>> = None;
     let mut lm_head_raw: Option<Vec<BF16>> = None;
-    let mut layers: Vec<PartialLayer> = (0..config.num_layers)
+    // Qwen4: the MTP layer after the model's, loaded when drafts are asked and the checkpoint has
+    // one.
+    let mtp_layer = (config.qwen4.is_some()
+        && crate::jit::knobs::knobs().mtp_draft > 0
+        && tensor_shard
+            .as_ref()
+            .is_some_and(|m| m.contains_key("mtp.fc_hidden.weight")))
+    .then_some(config.num_layers);
+    let mut layers: Vec<PartialLayer> = (0..config.num_layers + usize::from(mtp_layer.is_some()))
         .map(|_| PartialLayer::default())
         .collect();
+    // Qwen4: the tensors of the model's last mixer of the streams.
+    let mut global = PartialLayer::default();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
     let started = Instant::now();
 
@@ -1220,7 +1543,7 @@ pub fn load_model(
             let view = tensors.tensor(name).map_err(|e| {
                 HerbertError::ModelLoad(format!("tensor {name} missing from {shard}: {e}"))
             })?;
-            Ok(match classify(name) {
+            Ok(match classify(name, mtp_layer) {
                 Kind::Embedding => Loaded::Embedding(load_bf16_from_view(&view, name)?),
                 Kind::FinalNorm => Loaded::FinalNorm(load_bf16_from_view(&view, name)?),
                 Kind::FinalNormBias => Loaded::FinalNormBias(load_bf16_from_view(&view, name)?),
@@ -1448,6 +1771,39 @@ pub fn load_model(
                         weights,
                     }
                 }
+                Kind::PaddedMatrix { layer, field } => {
+                    let shape = view.shape();
+                    if shape.len() != 2 {
+                        return Err(HerbertError::ModelLoad(format!(
+                            "{name}: a matrix has 2 dimensions, not {shape:?}"
+                        )));
+                    }
+                    let mut data = load_bf16_from_view(&view, name)?;
+                    let rows = shape[0].next_multiple_of(16);
+                    data.resize(rows * shape[1], 0);
+                    Loaded::Matrix {
+                        layer,
+                        field,
+                        weight: pack(&data, rows, shape[1], name)?,
+                    }
+                }
+                Kind::GlobalBf16 { field } => Loaded::GlobalBf16 {
+                    field,
+                    data: load_bf16_from_view(&view, name)?,
+                },
+                Kind::GlobalMatrix { field } => {
+                    let shape = view.shape();
+                    if shape.len() != 2 {
+                        return Err(HerbertError::ModelLoad(format!(
+                            "{name}: a matrix has 2 dimensions, not {shape:?}"
+                        )));
+                    }
+                    let data = load_bf16_from_view(&view, name)?;
+                    Loaded::GlobalMatrix {
+                        field,
+                        weight: pack(&data, shape[0], shape[1], name)?,
+                    }
+                }
                 Kind::Skipped => {
                     Loaded::Skipped(name.split('.').take(2).collect::<Vec<_>>().join("."))
                 }
@@ -1558,6 +1914,12 @@ pub fn load_model(
                     l.matrices.insert("gate_proj", gate);
                     l.matrices.insert("up_proj", up);
                 }
+                Loaded::GlobalBf16 { field, data } => {
+                    global.bf16.insert(field, data);
+                }
+                Loaded::GlobalMatrix { field, weight } => {
+                    global.matrices.insert(field, weight);
+                }
                 Loaded::Skipped(prefix) => *skipped.entry(prefix).or_default() += 1,
             }
         }
@@ -1582,8 +1944,16 @@ pub fn load_model(
 
     let mut embed_tokens = embed_tokens
         .ok_or_else(|| HerbertError::ModelLoad("missing model.embed_tokens.weight".into()))?;
-    let mut norm =
-        final_norm.ok_or_else(|| HerbertError::ModelLoad("missing model.norm.weight".into()))?;
+    // Qwen4 has no final norm: its last mixer of the streams feeds the head (`Model::hc_mixer`).
+    let mut norm = if config.qwen4.is_some() {
+        vec![0; config.hidden_size]
+    } else {
+        final_norm.ok_or_else(|| HerbertError::ModelLoad("missing model.norm.weight".into()))?
+    };
+    let hc_mixer = match &config.qwen4 {
+        Some(q) => Some(global.take_hyper(usize::MAX, "hc_mixer", q, config.hidden_size, false)?),
+        None => None,
+    };
     // Nemotron's `LayerNorm1P`: the weight then the bias, as the kernel reads them.
     if config.norm_type == crate::core::config::NormType::LayerNorm1P {
         let bias = final_norm_bias
@@ -1620,6 +1990,50 @@ pub fn load_model(
     if let Some(g) = &config.granite {
         fold(&mut embed_tokens, g.embedding_multiplier, false);
     }
+    // Qwen4's MTP: its layer finalized as one more full-attention layer with experts.
+    let mtp = match (mtp_layer, &config.qwen4) {
+        (Some(l), Some(q)) => {
+            let partial = layers
+                .pop()
+                .ok_or_else(|| HerbertError::ModelLoad("mtp: no layer".into()))?;
+            let mut c = config.clone();
+            c.layer_types
+                .push(crate::core::config::LayerType::FullAttention);
+            if let Some(m) = c.qwen_moe.as_mut() {
+                m.sparse.push(true);
+            }
+            let layer = partial.finalize(l, &c)?;
+            let mixer = global.take_hyper(usize::MAX, "mtp", q, config.hidden_size, false)?;
+            let fc_embedding = global.take_matrix(usize::MAX, "mtp_fc_embedding")?;
+            let fc_hidden = global.take_matrix(usize::MAX, "mtp_fc_hidden")?;
+            let norm_embedding = global.take_bf16(usize::MAX, "mtp_norm_embedding")?;
+            let norm_hidden = global.take_bf16(usize::MAX, "mtp_norm_hidden")?;
+            let h = config.hidden_size;
+            if fc_embedding.n != h
+                || fc_embedding.k != h
+                || fc_hidden.n != h
+                || fc_hidden.k != h
+                || norm_embedding.len() != h
+                || norm_hidden.len() != q.hc * h
+            {
+                return Err(HerbertError::ModelLoad(
+                    "mtp: fc / pre-fc norms of unexpected shapes".into(),
+                ));
+            }
+            if show_progress {
+                eprintln!("[loader] mtp: its layer loaded as layer {l} (attention, {} experts), fc_embedding, fc_hidden, its mixer", c.qwen_moe.as_ref().map_or(0, |m| m.num_experts));
+            }
+            Some(crate::model::Mtp {
+                layer,
+                fc_embedding,
+                fc_hidden,
+                norm_embedding,
+                norm_hidden,
+                mixer,
+            })
+        }
+        _ => None,
+    };
     let decoder_layers: Vec<DecoderLayer> = layers
         .into_iter()
         .enumerate()
@@ -1657,6 +2071,8 @@ pub fn load_model(
                 AVec::from_vec(vec![0.0f32; n]),
             )
         }),
+        hc_mixer,
+        mtp,
     };
     Ok((config, model))
 }

@@ -162,8 +162,9 @@ pub fn loaded<B: Backend>(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| family.name().into())
     });
-    let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
-        .map_err(|e| format!("tokenizer.json: {e}"))?;
+    let mut tokenizer =
+        Tokenizer::from_file(herbert_chat::family::model_file(dir, "tokenizer.json"))
+            .map_err(|e| format!("tokenizer.json: {e}"))?;
     // A model without a chat template (an embedding model, a cross-encoder reranker) still loads:
     // its template refuses every chat request, and `/v1/embeddings` or `/v1/rerank` is what it
     // serves.
@@ -171,12 +172,13 @@ pub fn loaded<B: Backend>(
     let template = Arc::new(match Template::load(dir, family) {
         Ok(t) => t,
         Err(e) => {
+            let (routes, source) = ("/v1/embeddings and /v1/rerank", NO_CHAT_TEMPLATE);
             eprintln!(
-                "[serve] {}: {e}: no chat route; /v1/embeddings and /v1/rerank only",
+                "[serve] {}: {e}: no chat route; {routes} only",
                 dir.display()
             );
             chat = false;
-            Template::from_source(NO_CHAT_TEMPLATE.into(), family).map_err(|e| e.to_string())?
+            Template::from_source(source.into(), family).map_err(|e| e.to_string())?
         }
     });
     // An encoder without a chat template: the truncation of its `tokenizer.json` is not
@@ -250,7 +252,7 @@ pub fn loaded<B: Backend>(
             let extra = format!(
                 "template {}; tokenizer {}; weights {files:?}; {engine_desc}",
                 fnv(template.source.as_bytes()),
-                std::fs::read(dir.join("tokenizer.json"))
+                std::fs::read(herbert_chat::family::model_file(dir, "tokenizer.json"))
                     .map(|b| fnv(&b))
                     .unwrap_or_default(),
             );
@@ -1145,14 +1147,12 @@ async fn apply_template(State(app): State<Arc<App>>, Json(body): Json<Value>) ->
         Ok(ready) => ready,
         Err(r) => return r,
     };
-    // The family's default, as a chat request renders it.
-    let thinking = body
-        .pointer("/chat_template_kwargs/enable_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(ready.family.thinks_by_default());
+    // The request's `chat_template_kwargs`, as a chat request renders them (the family's default
+    // without any).
+    let (kwargs, _) = crate::worker::template_kwargs(&body, ready.family, &ready.template.source);
     match ready
         .template
-        .render(&body["messages"], body.get("tools"), thinking, true)
+        .render_kwargs(&body["messages"], body.get("tools"), &kwargs, true)
     {
         Ok(prompt) => Json(json!({ "prompt": prompt })).into_response(),
         Err(e) => error(

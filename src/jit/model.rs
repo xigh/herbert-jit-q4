@@ -41,6 +41,28 @@ pub struct ModelWeights<'a> {
     pub lm_head: &'a [u16],
     /// Gemma 4: the per-layer embeddings; `None` on Qwen3.5.
     pub gemma: Option<GemmaModelWeights<'a>>,
+    /// Qwen4: the model's last mixer of the streams, which feeds the head in place of the final
+    /// norm.
+    pub hc_mixer: Option<crate::jit::HyperWeights<'a>>,
+    /// Qwen4: the MTP layer and its weights (`--tune mtp.draft=N`); `None` otherwise.
+    pub mtp: Option<MtpWeights<'a>>,
+}
+
+/// Qwen4's MTP, borrowed (`model::Mtp`).
+pub struct MtpWeights<'a> {
+    /// Its layer: an attention layer of the model's form (mixers of the streams, QSA indexer,
+    /// experts).
+    pub layer: &'a LayerWeights<'a>,
+    /// `fc_embedding`, R16, `N = K = hidden`.
+    pub fc_embedding: &'a [u16],
+    /// `fc_hidden`, R16, `N = K = hidden`, on each stream.
+    pub fc_hidden: &'a [u16],
+    /// `pre_fc_norm_embedding` `[hidden]`, bf16 (`(1 + w)`).
+    pub norm_embedding: &'a [u16],
+    /// `pre_fc_norm_hidden` `[hc · hidden]`, bf16 (`(1 + w)`), one norm over a row's streams.
+    pub norm_hidden: &'a [u16],
+    /// Its last mixer of the streams (no injection), before the model's head.
+    pub mixer: crate::jit::HyperWeights<'a>,
 }
 
 /// The model-level weights of a Gemma 4 model, borrowed (`model/gemma.rs`).
@@ -366,12 +388,28 @@ pub struct Recurrence {
     logits: Vec<u16>,
     pos: usize,
     is_filled: bool,
+    /// Qwen4: the conv histories of the PLE layers end to end, and each PLE layer's n-gram history
+    /// `(prev, seg)`; empty elsewhere (its residual streams are rebuilt from the embedding at
+    /// every token: no state).
+    ple: Vec<f32>,
+    ngram: Vec<(Vec<u32>, usize)>,
+    /// Qwen4: the raw keys of each attention layer's incomplete QSA group (the compressed keys of
+    /// the complete groups stay with the K/V, `Runner::qsa_words`); empty elsewhere.
+    qsa: Vec<f32>,
+    /// Qwen4's MTP: its incomplete QSA group's raw keys; empty without it.
+    mtp_tail: Vec<f32>,
 }
 
 impl Recurrence {
-    /// Bytes held: the two DeltaNet states and the logits.
+    /// Bytes held: the two DeltaNet states, Qwen4's PLE histories and QSA tails, and the logits.
     pub fn byte_size(&self) -> usize {
-        4 * (self.dn_conv.len() + self.dn_recurrent.len()) + 2 * self.logits.len()
+        4 * (self.dn_conv.len()
+            + self.dn_recurrent.len()
+            + self.ple.len()
+            + self.qsa.len()
+            + self.mtp_tail.len())
+            + 2 * self.logits.len()
+            + self.ngram.iter().map(|n| 4 * n.0.len() + 8).sum::<usize>()
     }
 
     /// The position it stands for (0 while empty).
@@ -385,12 +423,14 @@ impl Recurrence {
 /// the generated programs hold.
 pub struct KvLane {
     kv: Vec<u16>,
+    /// Qwen4's MTP: its K/V (its own layer's rows, the same positions); empty without it.
+    mtp: Vec<u16>,
 }
 
 impl KvLane {
     /// Bytes held.
     pub fn byte_size(&self) -> usize {
-        2 * self.kv.len()
+        2 * (self.kv.len() + self.mtp.len())
     }
 }
 
@@ -470,6 +510,21 @@ pub struct Runner {
     /// the AArch64 traversal runs by chunks, one `Carry` per value head after
     /// the states (the chunk a call left open: [`carry_floats`]).
     dn_rec_stride: usize,
+    /// Qwen4: the n-gram tables of each PLE layer and their token history, fed on the host before
+    /// each block (`jit::qwen4`); empty elsewhere.
+    qwen4_ngram: Vec<crate::jit::qwen4::Ngram>,
+    /// Qwen4's QSA indexer: the u16 words per position of the compressed keys each attention layer
+    /// keeps after its values in [`Self::kv`] (`[capacity / compress][dim]` f32; carried by
+    /// [`Self::kv_rows`], so by the lanes and the pins as the K/V); 0 elsewhere.
+    qsa_words: usize,
+    /// The raw keys of each attention layer's incomplete group, `[attention
+    /// layers][compress][dim]` f32 (in the [`Recurrence`]; reset with the conversation).
+    qsa_tail: crate::core::avec::AVec<f32>,
+    /// The RoPE tables in f32 for the indexer, `[positions][rotary_ndims / 2]` each (the
+    /// attention's are bf16).
+    qsa_rope: (crate::core::avec::AVec<f32>, crate::core::avec::AVec<f32>),
+    /// Qwen4's MTP (`--tune mtp.draft=N`, [`Self::enable_mtp`]); `None` otherwise.
+    mtp: Option<Box<mtp::MtpState>>,
 }
 
 /// What a prefill pass returns to the caller — **nothing but numbers**.
@@ -630,10 +685,47 @@ impl Runner {
         let mut kv_offsets = Vec::with_capacity(n_layers + 1);
         let mut kv_total = 0usize;
         kv_offsets.push(0);
+        // Qwen4: each attention layer's compressed keys of the QSA indexer after its values, as
+        // many u16 per position.
+        let qsa_words = shape.qwen4.map_or(0, |q| q.qsa.words_per_position());
+        if qsa_words > 0 && kv_r16 {
+            return Err(HerbertError::Backend(
+                "qwen4_moe: no R16 copies of the K/V (AArch64 block attention)".into(),
+            ));
+        }
         for &st in &kv_strides {
             kv_total += if kv_r16 { 4 } else { 2 } * shape.n_kv_heads * st;
+            if st > 0 {
+                kv_total += qsa_words * budget.kv_reserve_tokens;
+            }
             kv_offsets.push(kv_total);
         }
+        let qsa_layers = kv_strides.iter().filter(|&&st| st > 0).count();
+        let qsa_tail = match shape.qwen4 {
+            Some(q) => crate::core::avec::AVec::zeroed(qsa_layers * q.qsa.compress * q.qsa.dim),
+            None => crate::core::avec::AVec::new(),
+        };
+        // The indexer's RoPE in f32: the tables of the attention layers' `rotary_ndims`.
+        let qsa_rope = match shape.qwen4 {
+            Some(_) => {
+                let rn = geometries.first().map_or(0, |&(_, rn)| rn);
+                let t = tables
+                    .iter()
+                    .find(|t| !t.sliding && t.rotary_ndims == rn)
+                    .ok_or_else(|| {
+                        HerbertError::Backend("qwen4_moe: no RoPE table for the QSA indexer".into())
+                    })?;
+                let want = budget.kv_reserve_tokens * (rn / 2);
+                (
+                    crate::core::avec::AVec::from_vec(t.cos[..want].to_vec()),
+                    crate::core::avec::AVec::from_vec(t.sin[..want].to_vec()),
+                )
+            }
+            None => (
+                crate::core::avec::AVec::new(),
+                crate::core::avec::AVec::new(),
+            ),
+        };
         // The two persistent states of the linear mixer. `AVec::zeroed` already
         // makes them blank: a new `Runner` does not need `reset`.
         let (dn_conv_stride, dn_rec_stride, n_delta) = match delta {
@@ -711,6 +803,11 @@ impl Runner {
             dn_conv_stride,
             dn_recurrent: crate::core::avec::AVec::zeroed(n_delta * dn_rec_stride),
             dn_rec_stride,
+            qwen4_ngram: Vec::new(),
+            qsa_words,
+            qsa_tail,
+            qsa_rope,
+            mtp: None,
         };
         Ok(runner)
     }
@@ -730,7 +827,11 @@ impl Runner {
                     .as_ref()
                     .map_or(0, |(c, s)| c.len() + s.len())
                 + self.logits.len())
-            + 4 * (self.dn_conv.len() + self.dn_recurrent.len())
+            + 4 * (self.dn_conv.len()
+                + self.dn_recurrent.len()
+                + self.qsa_tail.len()
+                + self.qsa_rope.0.len()
+                + self.qsa_rope.1.len())
     }
 
     /// The hidden state of the last row of the last pass after the final norm (what the language
@@ -779,6 +880,225 @@ impl Runner {
         }
         self.dn_conv.fill(0.0);
         self.dn_recurrent.fill(0.0);
+        if let Some(q) = self.sched.qwen4_buffers_mut() {
+            q.reset();
+        }
+        for n in &mut self.qwen4_ngram {
+            n.reset();
+        }
+        self.qsa_tail.fill(0.0);
+        self.mtp_reset();
+    }
+
+    /// Qwen4: the n-gram tables of the PLE layers, in their order (one per PLE layer of the shape).
+    pub fn set_qwen4_ngram(&mut self, tables: Vec<crate::jit::qwen4::Ngram>) -> Result<()> {
+        let want = self.shape.qwen4.map_or(0, |q| q.ple_layers);
+        let width = self.shape.qwen4.map_or(0, |q| q.ple_dim);
+        if tables.len() != want || tables.iter().any(|t| t.width() != width) {
+            return Err(HerbertError::Backend(format!(
+                "qwen4_moe: {} n-gram tables for {want} PLE layers of {width}",
+                tables.len()
+            )));
+        }
+        self.qwen4_ngram = tables;
+        self.qwen4_ngram_jit()?;
+        Ok(())
+    }
+
+    /// `Knobs::ple_jit`: the emitted gather set up when every table comes from a Q4 or int8 file
+    /// the gather reads (its mapping advised random, its history `eos`); the host path
+    /// otherwise (said).
+    fn qwen4_ngram_jit(&mut self) -> Result<()> {
+        if let Some(b) = self.sched.qwen4_buffers_mut() {
+            b.ngram = None;
+        }
+        let Some(first) = self.qwen4_ngram.first() else {
+            return Ok(());
+        };
+        if !crate::jit::knobs::knobs().ple_jit {
+            eprintln!("[qwen4] n-gram rows: host gather (ple.jit=0)");
+            return Ok(());
+        }
+        let x86 = cfg!(target_arch = "x86_64")
+            && crate::core::isa::feature("avx2")
+            && crate::core::isa::feature("f16c");
+        let (ngram, heads_per_ngram, eos) = first.geometry();
+        let mut spec: Option<crate::jit::execution::abi::Qwen4NgramSpec> = None;
+        let mut layers: Vec<u64> = Vec::new();
+        let mut maps = Vec::new();
+        for n in &self.qwen4_ngram {
+            let Some((map, t)) = n.jit_table() else {
+                eprintln!("[qwen4] n-gram rows: host gather (bf16 shards)");
+                return Ok(());
+            };
+            let codec = match t.codec {
+                crate::jit::ngramq::Codec::Q4 { block } => {
+                    crate::jit::execution::abi::Qwen4NgramCodec::Q4 { block }
+                }
+                crate::jit::ngramq::Codec::Int8 => {
+                    crate::jit::execution::abi::Qwen4NgramCodec::Int8
+                }
+                c => {
+                    eprintln!(
+                        "[qwen4] n-gram rows: host gather (codec {} not emitted)",
+                        c.name()
+                    );
+                    return Ok(());
+                }
+            };
+            let s = crate::jit::execution::abi::Qwen4NgramSpec {
+                ngram,
+                heads_per_ngram,
+                layers: self.qwen4_ngram.len(),
+                dim: t.dim,
+                codec,
+                eos,
+                rows_only: false,
+            };
+            if spec.is_some_and(|p| p != s)
+                || n.geometry() != (ngram, heads_per_ngram, eos)
+                || s.record_bytes() != t.record_bytes()
+            {
+                eprintln!("[qwen4] n-gram rows: host gather (tables of different geometries)");
+                return Ok(());
+            }
+            spec = Some(s);
+            let (mult, sizes, offsets) = n.hash_constants();
+            layers.push(map.as_ptr() as u64 + t.offset as u64);
+            layers.push(0);
+            layers.extend(mult.iter().map(|&v| v as u64));
+            layers.extend(sizes.iter().map(|&v| v as u64));
+            layers.extend(offsets.iter().map(|&v| v as u64));
+            if !maps
+                .iter()
+                .any(|m: &std::sync::Arc<memmap2::Mmap>| std::sync::Arc::ptr_eq(m, map))
+            {
+                maps.push(map.clone());
+            }
+        }
+        let spec = spec.expect("a table");
+        if !x86 {
+            eprintln!("[qwen4] n-gram rows: host gather (the emitted gather needs x86-64 with AVX2 and F16C)");
+            return Ok(());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Err(e) = crate::jit::arch::x86::execution::ngram::supported(&spec) {
+            eprintln!("[qwen4] n-gram rows: host gather ({})", e.0);
+            return Ok(());
+        }
+        let mut place = "the file's mapping, advised random";
+        if crate::jit::knobs::knobs().ple_ram && maps.len() == 1 {
+            // `ple.read=ram`: the whole file in an anonymous buffer, read once here; the
+            // descriptors rebased onto it.
+            match ram_copy(&maps[0], self.qwen4_ngram[0].table_file().map(|f| &**f)) {
+                Ok(ram) => {
+                    let (from, to) = (maps[0].as_ptr() as u64, ram.as_ptr() as u64);
+                    let words = spec.layer_words();
+                    for l in 0..spec.layers {
+                        layers[l * words] = layers[l * words] - from + to;
+                    }
+                    maps = vec![ram];
+                    place = "memory (ple.read=ram)";
+                }
+                Err(e) => eprintln!(
+                    "[qwen4] n-gram rows: ple.read=ram refused ({e}); the mapping instead"
+                ),
+            }
+        }
+        #[cfg(unix)]
+        if place.starts_with("the file") {
+            for m in &maps {
+                // A hint outside the hot path: its failure changes nothing but the time.
+                let _ = m.advise(memmap2::Advice::Random);
+            }
+        }
+        let mut jit = crate::jit::schedule::qwen4::NgramJit {
+            spec,
+            layers,
+            hist: crate::core::avec::AVec::zeroed(ngram),
+            maps,
+        };
+        jit.reset();
+        eprintln!(
+            "[qwen4] n-gram rows: emitted gather ({:?}, {} layer(s), {} heads of {}, from {place})",
+            spec.codec,
+            spec.layers,
+            spec.heads(),
+            spec.dim
+        );
+        let b = self
+            .sched
+            .qwen4_buffers_mut()
+            .ok_or_else(|| HerbertError::Backend("qwen4_moe: no Qwen4 buffers".into()))?;
+        b.ngram = Some(jit);
+        Ok(())
+    }
+
+    /// Whether the n-gram rows are gathered by the emitted kernels (the host then writes no PLE
+    /// input).
+    pub(crate) fn ngram_emitted(&self) -> bool {
+        self.sched
+            .qwen4_buffers()
+            .is_some_and(|b| b.ngram.is_some())
+    }
+
+    /// The n-gram history of each PLE layer, `(prev, seg)` (the emitted gather's buffer, or each
+    /// host table's).
+    pub(crate) fn ngram_context(&self) -> Vec<(Vec<u32>, usize)> {
+        match self.sched.qwen4_buffers().and_then(|b| b.ngram.as_ref()) {
+            Some(j) => self.qwen4_ngram.iter().map(|_| j.context()).collect(),
+            None => self.qwen4_ngram.iter().map(|n| n.context()).collect(),
+        }
+    }
+
+    /// [`Self::ngram_context`] written into `slots` (no allocation).
+    pub(crate) fn ngram_context_into(&self, slots: &mut [(Vec<u32>, usize)]) {
+        let jit = self.sched.qwen4_buffers().and_then(|b| b.ngram.as_ref());
+        for (slot, n) in slots.iter_mut().zip(&self.qwen4_ngram) {
+            match jit {
+                Some(j) => {
+                    let k = j.spec.ngram - 1;
+                    for (d, &h) in slot.0.iter_mut().zip(&j.hist[..k]) {
+                        *d = h as u32;
+                    }
+                    slot.1 = j.hist[k] as usize;
+                }
+                None => {
+                    let (prev, seg) = n.context();
+                    slot.0.copy_from_slice(&prev);
+                    slot.1 = seg;
+                }
+            }
+        }
+    }
+
+    /// The history of [`Self::ngram_context`] put back.
+    pub(crate) fn ngram_set_context(&mut self, slots: &[(Vec<u32>, usize)]) {
+        if let Some(j) = self
+            .sched
+            .qwen4_buffers_mut()
+            .and_then(|b| b.ngram.as_mut())
+        {
+            if let Some(s) = slots.first() {
+                j.set_context(&s.0, s.1);
+            }
+            return;
+        }
+        for (n, slot) in self.qwen4_ngram.iter_mut().zip(slots) {
+            n.set_context(&slot.0, slot.1);
+        }
+    }
+
+    /// Qwen4: the PLE input of each PLE layer, written by [`Self::qwen4_feed`].
+    fn qwen4_inputs(&mut self) -> Vec<(*mut u16, usize)> {
+        match self.sched.qwen4_buffers_mut() {
+            Some(b) => b
+                .ple_e
+                .iter_mut()
+                .map(|e| (e.as_mut_ptr(), e.len()))
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Rewinds the state to its first `p` positions, without copying: the KV
@@ -862,6 +1182,12 @@ impl Runner {
     /// DeltaNet state lengths. A `Runner` rebuilt larger has
     /// other offsets — the snapshot taken before is expired, specifically.
     fn compatible_snapshot(&self, s: &Instantaneous) -> Result<()> {
+        // Qwen4: the PLE's conv and n-gram histories are not in an `Instantaneous` (the server
+        // takes them through `Recurrence`, its snapshots and pins; the `Instantaneous` is
+        // Gemma's side slot and the chat's save).
+        if self.shape.qwen4.is_some() {
+            return Err(HerbertError::Backend("qwen4_moe: an Instantaneous does not hold the PLE's histories (use the Recurrence snapshots)".to_string()));
+        }
         // A snapshot read from a file: its own offsets inside its KV must hold the positions it
         // claims, layer by layer, before anything is sliced with them.
         let nkv = self.shape.n_kv_heads;
@@ -1058,6 +1384,13 @@ impl Runner {
                     f(at..at + n * hd);
                 }
             }
+            // Qwen4: the compressed keys of the QSA indexer, `qsa_words` per position (those of the
+            // groups of the `n` positions; the incomplete group's are rewritten when it
+            // completes).
+            if self.qsa_words > 0 {
+                let at = self.kv_offsets[l] + 2 * nkv * st;
+                f(at..at + n * self.qsa_words);
+            }
         }
     }
 
@@ -1150,6 +1483,37 @@ impl Runner {
         Ok(())
     }
 
+    /// The bytes of [`Self::kv_save`]`(n)` written back over the first `n`
+    /// positions of the live K/V, the R16 copies rebuilt, nothing else
+    /// touched: on a DeltaNet model, [`Self::recurrence_restore`] of the
+    /// snapshot taken at `n` follows (it sets the position). The K/V of a
+    /// prefix kept apart from the lanes (herbert-serve's pins).
+    pub fn kv_put(&mut self, n: usize, bytes: &[u8]) -> Result<()> {
+        if n >= self.kv_reserve_tokens {
+            return Err(HerbertError::Backend(format!(
+                "kv_put of {n} positions: {} reserved",
+                self.kv_reserve_tokens
+            )));
+        }
+        let mut ranges = Vec::new();
+        self.kv_rows(n, |r| ranges.push(r));
+        let total: usize = ranges.iter().map(|r| 2 * r.len()).sum();
+        if total != bytes.len() {
+            return Err(HerbertError::Backend(format!(
+                "kv_put of {n} positions: {} bytes, {total} expected",
+                bytes.len()
+            )));
+        }
+        let mut at = 0;
+        for r in ranges {
+            let len = 2 * r.len();
+            le_bytes_mut(&mut self.kv[r]).copy_from_slice(&bytes[at..at + len]);
+            at += len;
+        }
+        self.rebuild_r16(n);
+        Ok(())
+    }
+
     // ── The state of a DeltaNet model apart from its K/V: snapshots, lanes ──
 
     /// The positions a prompt's call must start on for its rows to have the
@@ -1185,12 +1549,20 @@ impl Runner {
 
     /// Reserves a [`Recurrence`] for this `Runner`: the only allocation of one.
     pub fn recurrence_reserve(&self) -> Recurrence {
+        let ple = self
+            .sched
+            .qwen4_buffers()
+            .map_or(0, |b| b.ple_state.iter().map(|v| v.len()).sum());
         Recurrence {
             dn_conv: vec![0.0; self.dn_conv.len()],
             dn_recurrent: vec![0.0; self.dn_recurrent.len()],
             logits: vec![0; self.logits.len()],
             pos: 0,
             is_filled: false,
+            ple: vec![0.0; ple],
+            ngram: self.ngram_context(),
+            qsa: vec![0.0; self.qsa_tail.len()],
+            mtp_tail: self.mtp_tail().to_vec(),
         }
     }
 
@@ -1206,6 +1578,17 @@ impl Runner {
         r.dn_conv.copy_from_slice(&self.dn_conv);
         r.dn_recurrent.copy_from_slice(&self.dn_recurrent);
         r.logits.copy_from_slice(&self.logits);
+        // Qwen4: the PLE's conv histories and n-gram histories go with the DeltaNet's states.
+        if let Some(b) = self.sched.qwen4_buffers() {
+            let mut at = 0;
+            for v in &b.ple_state {
+                r.ple[at..at + v.len()].copy_from_slice(v);
+                at += v.len();
+            }
+        }
+        self.ngram_context_into(&mut r.ngram);
+        r.qsa.copy_from_slice(&self.qsa_tail);
+        r.mtp_tail.copy_from_slice(self.mtp_tail());
         r.pos = self.pos;
         r.is_filled = true;
         Ok(())
@@ -1223,6 +1606,17 @@ impl Runner {
         self.dn_conv.copy_from_slice(&r.dn_conv);
         self.dn_recurrent.copy_from_slice(&r.dn_recurrent);
         self.logits.copy_from_slice(&r.logits);
+        if let Some(b) = self.sched.qwen4_buffers_mut() {
+            let mut at = 0;
+            for v in &mut b.ple_state {
+                let n = v.len();
+                v.copy_from_slice(&r.ple[at..at + n]);
+                at += n;
+            }
+        }
+        self.ngram_set_context(&r.ngram);
+        self.qsa_tail.copy_from_slice(&r.qsa);
+        self.mtp_tail_put(&r.mtp_tail);
         self.pos = r.pos;
         self.argmax_valid = false;
         unsafe {
@@ -1232,9 +1626,21 @@ impl Runner {
     }
 
     fn compatible_recurrence(&self, r: &Recurrence) -> Result<()> {
+        let ple = self
+            .sched
+            .qwen4_buffers()
+            .map_or(0, |b| b.ple_state.iter().map(|v| v.len()).sum::<usize>());
         if r.dn_conv.len() != self.dn_conv.len()
             || r.dn_recurrent.len() != self.dn_recurrent.len()
             || r.logits.len() != self.logits.len()
+            || r.ple.len() != ple
+            || r.qsa.len() != self.qsa_tail.len()
+            || r.mtp_tail.len() != self.mtp_tail().len()
+            || r.ngram.len() != self.qwen4_ngram.len()
+            || r.ngram
+                .iter()
+                .zip(&self.qwen4_ngram)
+                .any(|(a, n)| a.0.len() != n.context().0.len())
         {
             return Err(HerbertError::Backend(
                 "backend_jit: the snapshot has been reserved for a different Runner".into(),
@@ -1248,7 +1654,10 @@ impl Runner {
     pub fn lane_reserve(&self) -> KvLane {
         let mut len = 0;
         self.kv_rows(self.kv_reserve_tokens, |r| len += r.len());
-        KvLane { kv: vec![0; len] }
+        KvLane {
+            kv: vec![0; len],
+            mtp: vec![0; self.mtp_lane_len()],
+        }
     }
 
     /// The live K/V and `lane` exchanged: the first `max(live, held)`
@@ -1272,8 +1681,27 @@ impl Runner {
             self.kv[r.start..r.start + rows].swap_with_slice(&mut lane.kv[at..at + rows]);
             (at, moved) = (at + r.len(), moved + 2 * rows);
         }
+        if lane.mtp.len() == self.mtp_lane_len() && !lane.mtp.is_empty() {
+            self.mtp_lane_swap(&mut lane.mtp, n);
+        }
         self.rebuild_r16(held.min(self.kv_reserve_tokens));
         Ok(moved)
+    }
+
+    /// Qwen4: the positions the last attention layer of the last row saw beyond the dense part
+    /// (empty while every position is visible), and the counts `[sparse selections, boundary
+    /// ties]` since the mount (`herbert-jit-ids`).
+    pub fn qsa_last_selection(&self) -> Option<(Vec<u32>, [u64; 2])> {
+        let b = self.sched.qwen4_buffers()?;
+        // The decode's counts, and those of the block prefill's rows.
+        let rows = b
+            .qsa_row_stats
+            .chunks(2)
+            .fold([0u64; 2], |acc, c| [acc[0] + c[0], acc[1] + c[1]]);
+        Some((
+            b.qsa_index[..b.qsa_count[0].min(b.qsa_index.len())].to_vec(),
+            [b.qsa_stats[0] + rows[0], b.qsa_stats[1] + rows[1]],
+        ))
     }
 
     /// Logits of the last pass, in bf16.
@@ -1353,11 +1781,72 @@ fn to_bf16(x: f32) -> u16 {
 
 pub(crate) mod apart;
 mod mounted;
+mod mtp;
 pub use apart::Standalone;
+pub use mtp::MtpStats;
 
 impl Runner {
     /// Number of layers of the mounted model.
     pub fn layer_count(&self) -> usize {
         self.n_layers
     }
+}
+
+/// `ple.read=ram`: `map`'s bytes copied into an anonymous mapping (huge pages advised), read by 16
+/// threads at load; refused when `/proc/meminfo`'s MemAvailable does not hold it with 8 GiB to
+/// spare.
+fn ram_copy(
+    map: &memmap2::Mmap,
+    file: Option<&std::fs::File>,
+) -> std::result::Result<std::sync::Arc<memmap2::Mmap>, String> {
+    let len = map.len();
+    let started = std::time::Instant::now();
+    #[cfg(not(unix))]
+    let _ = file;
+    let avail = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| {
+            m.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map(|kb| kb * 1024)
+        .ok_or("no MemAvailable in /proc/meminfo")?;
+    let margin = 8u64 << 30;
+    if (len as u64) + margin > avail {
+        return Err(format!(
+            "{len} bytes, {avail} available, a margin of {margin}"
+        ));
+    }
+    let mut ram = memmap2::MmapMut::map_anon(len).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    let _ = ram.advise(memmap2::Advice::HugePage);
+    let threads = 16;
+    let chunk = len.div_ceil(threads).next_multiple_of(1 << 21).max(1 << 21);
+    std::thread::scope(|s| {
+        for (i, dst) in ram.chunks_mut(chunk).enumerate() {
+            let src = &map[i * chunk..i * chunk + dst.len()];
+            s.spawn(move || {
+                // `pread` by pieces of 8 MiB (no page fault on the file's mapping), the mapping
+                // when there is no file.
+                #[cfg(unix)]
+                if let Some(f) = file {
+                    use std::os::unix::fs::FileExt;
+                    if dst.chunks_mut(8 << 20).enumerate().all(|(k, d)| {
+                        f.read_exact_at(d, (i * chunk + k * (8 << 20)) as u64)
+                            .is_ok()
+                    }) {
+                        return;
+                    }
+                }
+                dst.copy_from_slice(src);
+            });
+        }
+    });
+    let ram = ram.make_read_only().map_err(|e| e.to_string())?;
+    eprintln!(
+        "[qwen4] n-gram rows: {len} bytes read into memory in {:.1} s (MemAvailable was {avail})",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(std::sync::Arc::new(ram))
 }

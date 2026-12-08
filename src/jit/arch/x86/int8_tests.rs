@@ -1150,9 +1150,9 @@ fn q4_ymm_dot_speed() {
 /// `cargo test --release --lib int8_ymm_dot_speed -- --ignored --nocapture`: the int8 `ymm` kernel,
 /// one and two rows, weights L1-resident (sixteen columns, `K` 1 024, 120 rows), with the former
 /// saturating step (`Avx2`), the exact one on offset codes with a `vpxor` per load
-/// (`Avx2SignXor`), the exact one on weights packed as signed codes (`Avx2Sign`, the default without
-/// VNNI) and `vpdpbusd` where the machine has it. Five runs of 4 000 passes each, the best kept,
-/// then the same order again.
+/// (`Avx2SignXor`), the exact one on weights packed as signed codes (`Avx2Sign`, the default
+/// without VNNI) and `vpdpbusd` where the machine has it. Five runs of 4 000 passes each, the best
+/// kept, then the same order again.
 #[test]
 #[ignore = "a speed measurement, run by hand"]
 fn int8_ymm_dot_speed() {
@@ -1225,4 +1225,175 @@ fn int8_ymm_dot_speed() {
             }
         }
     }
+}
+
+/// `q4.scale16` (`int8::Q4_S16_GROUP_BYTES`): the kernels reading the 16-bit scales, in both forms,
+/// give the bits of the kernel reading the f32 ones, on the zmm kernel (every height) and on the
+/// ymm one (each dot product this machine runs), K from 256 to 8 192, f32 and bf16 outputs. Weights
+/// over several decades, a group of zeros.
+#[test]
+fn q4_scale16_bits() {
+    if !super::gemm_int8::available() {
+        return;
+    }
+    let mut seed = 23u64;
+    for k in [256usize, 512, 2048, 8192] {
+        let n = 32usize;
+        let mut w: Vec<u16> = (0..n * k)
+            .map(|i| bf16(rng(&mut seed) * [1.0, 1e-3, 30.0, 1e-6][i / 32 % 4]))
+            .collect();
+        for v in &mut w[k + 64..k + 96] {
+            *v = 0;
+        }
+        // Groups whose `signed_max / -8` is sub-normal (the case a scale's high half cannot hold):
+        // largest value (1 + 2⁻⁷)·2⁻¹²⁵, and one of a negative largest value, below 2⁻¹³⁰.
+        for (i, v) in w[3 * k + 32..3 * k + 64].iter_mut().enumerate() {
+            *v =
+                bf16(f32::from_bits(0x0101_0000) * if i == 5 { 1.0 } else { 0.3 * rng(&mut seed) });
+        }
+        for (i, v) in w[5 * k..5 * k + 32].iter_mut().enumerate() {
+            *v = bf16(
+                -f32::from_bits(0x0078_0000) * if i == 7 { 1.0 } else { 0.5 * rng(&mut seed) },
+            );
+        }
+        let packed = int8::pack_q4(&w, n, k);
+        let block32 = k / GROUP * int8::Q4_GROUP_BYTES;
+        let mut arms: Vec<(bool, Option<super::gemm_int8::YmmDot>, usize)> = Vec::new();
+        if super::gemm_int8::zmm() {
+            arms.extend((1..=super::gemm_int8::ZMM_ROWS).map(|mr| (true, None, mr)));
+        }
+        let mut dots = vec![
+            super::gemm_int8::YmmDot::Avx2,
+            super::gemm_int8::YmmDot::Avx2Words,
+        ];
+        if crate::core::isa::feature("avxvnni") {
+            dots.push(super::gemm_int8::YmmDot::Vnni);
+        }
+        for d in dots {
+            arms.extend((1..=super::gemm_int8::MAX_ROWS).map(|mr| (false, Some(d), mr)));
+        }
+        for (zmm, dot, mr) in arms {
+            let a_src: Vec<u16> = (0..mr * k).map(|_| bf16(rng(&mut seed) * 3.0)).collect();
+            let a_q = quantize(&a_src, mr, k);
+            for out_bf16 in [false, true] {
+                let mut outs: Vec<Vec<u8>> = Vec::new();
+                for form in 0..=2u8 {
+                    let w_form = if form == 0 {
+                        packed.clone()
+                    } else {
+                        int8::q4_narrow(&packed, &w, n, k, form).expect("scales on the grid")
+                    };
+                    let block = if form == 0 {
+                        block32
+                    } else {
+                        k / GROUP * int8::Q4_S16_GROUP_BYTES
+                    };
+                    assert_eq!(w_form.len(), n / 16 * block);
+                    let spec = MicroKernelSpec {
+                        mr,
+                        nr: 16,
+                        k_pairs: k / 2,
+                        k_odd: false,
+                        lda_bytes: a_row_bytes(k),
+                        a_fmt: AFormat::Bf16,
+                        ldc_bytes: n * if out_bf16 { 2 } else { 4 },
+                        n_tail: 16,
+                        out_bf16,
+                        opts: KernelOptions {
+                            neon: NeonOptions {
+                                w_int8: true,
+                                w_q4: true,
+                                q4_s16: form,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        k_dynamic: false,
+                    };
+                    let bytes = match dot {
+                        None => super::gemm_int8::emit_with(&spec, zmm).unwrap(),
+                        Some(d) => super::gemm_int8::emit_ymm(&spec, d).unwrap(),
+                    };
+                    let page = exec(&bytes);
+                    let run: unsafe extern "sysv64" fn(*const u8, *const u8, *mut u8) =
+                        unsafe { std::mem::transmute(page.as_ptr()) };
+                    let mut c = vec![0u8; mr * n * if out_bf16 { 2 } else { 4 }];
+                    let col = if out_bf16 { 32 } else { 64 };
+                    for b in 0..n / 16 {
+                        unsafe {
+                            run(
+                                a_q.as_ptr(),
+                                w_form.as_ptr().add(b * block),
+                                c.as_mut_ptr().add(b * col),
+                            )
+                        };
+                    }
+                    outs.push(c);
+                }
+                assert!(
+                    outs[0] == outs[1] && outs[0] == outs[2],
+                    "k {k} zmm {zmm} {dot:?} mr {mr} bf16 {out_bf16}: 16-bit scales differ"
+                );
+            }
+        }
+    }
+}
+
+/// `int8::q4_narrow`: the narrowed bytes hold the codes and each group's `signed_max` (−0 for
+/// zeros) where each form puts them, and that value times −1/8 is the stored f32 scale bit for bit,
+/// sub-normal quotients included; a scale off the grid (`--q4-grid7`'s `absmax / 7`, or a searched
+/// one) refuses the matrix.
+#[test]
+fn q4_scale16_narrow() {
+    let (n, k) = (32usize, 128usize);
+    let mut seed = 3u64;
+    let mut w: Vec<u16> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
+    for (i, v) in w[5 * k..5 * k + 32].iter_mut().enumerate() {
+        *v = bf16(f32::from_bits(0x0101_0000) * if i == 3 { 1.0 } else { 0.25 });
+    }
+    for v in &mut w[9 * k + 32..9 * k + 64] {
+        *v = 0;
+    }
+    let packed = int8::pack_q4(&w, n, k);
+    for form in 1..=2u8 {
+        let s = int8::q4_narrow(&packed, &w, n, k, form).unwrap();
+        let groups = k / GROUP;
+        for b in 0..n / 16 {
+            for g in 0..groups {
+                let src = (b * groups + g) * int8::Q4_GROUP_BYTES;
+                let bb = b * groups * int8::Q4_S16_GROUP_BYTES;
+                let (codes, scales) = if form == 1 {
+                    (bb + g * 288, bb + g * 288 + 256)
+                } else {
+                    (bb + g * 256, bb + groups * 256 + g * 32)
+                };
+                assert_eq!(&s[codes..codes + 256], &packed[src..src + 256]);
+                for lane in 0..16 {
+                    let row = b * 16 + lane;
+                    let v = u32::from_le_bytes(
+                        packed[src + 256 + 4 * lane..src + 260 + 4 * lane]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let half = u16::from_le_bytes([s[scales + 2 * lane], s[scales + 2 * lane + 1]]);
+                    assert_eq!(
+                        half,
+                        int8::q4_s16_scale(&w[row * k + g * GROUP..row * k + (g + 1) * GROUP])
+                    );
+                    assert_eq!((f(half) * -0.125).to_bits(), v, "row {row} group {g}");
+                }
+            }
+        }
+    }
+    // The sub-normal quotient of row 5's first group: its f32 scale has a low half, the 16-bit form
+    // still holds it.
+    let at = 256 + 4 * 5;
+    assert_ne!(
+        u32::from_le_bytes(packed[at..at + 4].try_into().unwrap()) & 0xffff,
+        0
+    );
+    // A scale off the grid.
+    let mut off = packed.clone();
+    off[256 + 4 * 7] ^= 1;
+    assert!(int8::q4_narrow(&off, &w, n, k, 2).is_none());
 }

@@ -6,8 +6,8 @@
 use super::{ExecutionError, GeneratedKernel};
 use crate::jit::execution::abi::Bf16Call;
 pub use crate::jit::execution::abi::{
-    CallFrame, CombineCall, CombineRowsCall, QwenOutCall, RouteCall, RouteRowsCall, RouteRowsSpec,
-    RouteRule, MAX_TOP_K,
+    CallFrame, CombineCall, CombineRowsCall, QwenOutCall, RouteCall, RoutePart, RouteRowsCall,
+    RouteRowsSpec, RouteRule, MAX_TOP_K,
 };
 use iced_x86::code_asm::*;
 use std::mem::offset_of;
@@ -839,6 +839,325 @@ pub fn route_rows(spec: RouteRowsSpec) -> Result<GeneratedKernel, ExecutionError
     unsafe { GeneratedKernel::new(build().map_err(err)?) }
 }
 
+/// [`route_rows`] in three nodes ([`RoutePart`]): the rows' selections on the team (one task per
+/// row, the code of `route_rows`'s row loop), the experts' rows counted, their calls set and every
+/// `(row, k)` placed in order on one task, the copies on the team (one task per row). The same
+/// weights, experts, places and copies as [`route_rows`].
+pub fn route_rows_part(
+    spec: RouteRowsSpec,
+    part: RoutePart,
+) -> Result<GeneratedKernel, ExecutionError> {
+    // The checks of `route_rows`.
+    route_rows(spec)?;
+    let RouteRowsSpec {
+        experts,
+        top_k,
+        max_rows,
+        a_row,
+        gate_up_out_row,
+        down_in_row,
+        down_out_row,
+        gate_up_tiles,
+        down_tiles,
+        rule,
+    } = spec;
+    let scores_bytes = (experts * 4).next_multiple_of(32);
+    let idx_off = scores_bytes;
+    let val_off = idx_off + 8 * MAX_TOP_K;
+    let frame_bytes = (val_off + 4 * MAX_TOP_K + 8).next_multiple_of(16);
+    let (sig_off, frame_bytes) = lfm_frame(rule, experts, val_off, frame_bytes);
+    let field = |f: usize| f as i32;
+    let build = || -> Result<Vec<u8>, iced_x86::IcedError> {
+        let mut a = CodeAssembler::new(64)?;
+        a.set_prefer_vex(true);
+        for reg in [rbx, rbp, r12, r13, r14, r15] {
+            a.push(reg)?;
+        }
+        a.sub(rsp, frame_bytes as i32)?;
+        a.mov(rbx, rdi)?;
+        a.mov(r14, rsi)?; // the row (Select, Copy)
+        a.mov(
+            rax,
+            qword_ptr(rbx + field(offset_of!(RouteRowsCall, frame))),
+        )?;
+        a.mov(r15, qword_ptr(rax + field(offset_of!(CallFrame, rows))))?;
+        match part {
+            RoutePart::Select => {
+                for (reg, value) in [
+                    (xmm8, -87.0f32),
+                    (xmm9, std::f32::consts::LOG2_E),
+                    (xmm10, 0.001_333_355_8),
+                    (xmm11, 0.009_618_129),
+                    (xmm12, 0.055_504_11),
+                    (xmm13, 0.240_226_5),
+                    (xmm14, std::f32::consts::LN_2),
+                    (xmm15, 1.0),
+                ] {
+                    a.mov(eax, value.to_bits())?;
+                    a.vmovd(reg, eax)?;
+                }
+                a.mov(
+                    rsi,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, scores))),
+                )?;
+                a.mov(rax, r14)?;
+                a.shl(rax, 5)?;
+                a.add(rsi, rax)?;
+                for b in 0..experts / 16 {
+                    for half in 0..2 {
+                        a.vpmovzxwd(
+                            ymm0,
+                            xmmword_ptr(rsi + (b * max_rows * 32 + half * 16) as i32),
+                        )?;
+                        a.vpslld(ymm0, ymm0, 16u32)?;
+                        a.vmovups(ymmword_ptr(rsp + (b * 64 + half * 32) as i32), ymm0)?;
+                    }
+                }
+                if let RouteRule::Lfm { .. } = rule {
+                    a.mov(
+                        rsi,
+                        qword_ptr(rbx + field(offset_of!(RouteRowsCall, per_expert_scale))),
+                    )?;
+                    emit_lfm_scores(&mut a, experts, sig_off)?;
+                }
+                for k in 0..top_k {
+                    let mut scan = a.create_label();
+                    let mut keep = a.create_label();
+                    a.mov(eax, 0xff80_0000u32)?;
+                    a.vmovd(xmm0, eax)?;
+                    a.xor(r8d, r8d)?;
+                    a.xor(r9d, r9d)?;
+                    a.set_label(&mut scan)?;
+                    a.vmovss(xmm1, dword_ptr(rsp + r9 * 4))?;
+                    a.vucomiss(xmm1, xmm0)?;
+                    a.jbe(keep)?;
+                    a.vmovaps(xmm0, xmm1)?;
+                    a.mov(r8, r9)?;
+                    a.set_label(&mut keep)?;
+                    a.inc(r9)?;
+                    a.cmp(r9, experts as i32)?;
+                    a.jb(scan)?;
+                    a.mov(qword_ptr(rsp + (idx_off + 8 * k) as i32), r8)?;
+                    a.vmovss(dword_ptr(rsp + (val_off + 4 * k) as i32), xmm0)?;
+                    a.mov(dword_ptr(rsp + r8 * 4), 0xff80_0000u32)?;
+                }
+                match rule {
+                    RouteRule::Gemma => {
+                        a.vmovss(xmm6, dword_ptr(rsp + val_off as i32))?;
+                        a.vxorps(xmm7, xmm7, xmm7)?;
+                        for k in 0..top_k {
+                            a.vmovss(xmm0, dword_ptr(rsp + (val_off + 4 * k) as i32))?;
+                            a.vsubss(xmm0, xmm0, xmm6)?;
+                            emit_exp(&mut a)?;
+                            a.vmovss(dword_ptr(rsp + (val_off + 4 * k) as i32), xmm0)?;
+                            a.vaddss(xmm7, xmm7, xmm0)?;
+                        }
+                    }
+                    RouteRule::Qwen { norm } => {
+                        emit_qwen_weights(&mut a, experts, top_k, norm, idx_off, val_off)?
+                    }
+                    RouteRule::Lfm { norm, scale_bits } => emit_lfm_weights(
+                        &mut a,
+                        top_k,
+                        norm,
+                        f32::from_bits(scale_bits),
+                        idx_off,
+                        val_off,
+                        sig_off,
+                    )?,
+                }
+                if rule == RouteRule::Gemma {
+                    a.mov(
+                        rsi,
+                        qword_ptr(rbx + field(offset_of!(RouteRowsCall, per_expert_scale))),
+                    )?;
+                }
+                a.imul_3(rax, r14, (4 * top_k) as i32)?;
+                a.mov(
+                    rdx,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, weights_out))),
+                )?;
+                a.add(rdx, rax)?;
+                a.mov(r10, qword_ptr(rbx + field(offset_of!(RouteRowsCall, ids))))?;
+                a.add(r10, rax)?;
+                for k in 0..top_k {
+                    a.mov(r8, qword_ptr(rsp + (idx_off + 8 * k) as i32))?;
+                    a.vmovss(xmm0, dword_ptr(rsp + (val_off + 4 * k) as i32))?;
+                    if rule == RouteRule::Gemma {
+                        a.vdivss(xmm0, xmm0, xmm7)?;
+                        a.vmulss(xmm0, xmm0, dword_ptr(rsi + r8 * 4))?;
+                    }
+                    a.vmovss(dword_ptr(rdx + (4 * k) as i32), xmm0)?;
+                    a.mov(dword_ptr(r10 + (4 * k) as i32), r8d)?;
+                }
+            }
+            RoutePart::Place => {
+                // No expert has a row yet; then the rows of each counted from `ids`.
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, row_counts))),
+                )?;
+                a.xor(ecx, ecx)?;
+                let mut zero = a.create_label();
+                a.set_label(&mut zero)?;
+                a.mov(qword_ptr(rax + rcx * 8), 0)?;
+                a.inc(rcx)?;
+                a.cmp(rcx, experts as i32)?;
+                a.jb(zero)?;
+                a.imul_3(r13, r15, top_k as i32)?; // rows · top_k
+                a.mov(r10, qword_ptr(rbx + field(offset_of!(RouteRowsCall, ids))))?;
+                let mut counted = a.create_label();
+                let mut count = a.create_label();
+                a.xor(ecx, ecx)?;
+                a.test(r13, r13)?;
+                a.je(counted)?;
+                a.set_label(&mut count)?;
+                a.mov(edx, dword_ptr(r10 + rcx * 4))?;
+                a.inc(qword_ptr(rax + rdx * 8))?;
+                a.inc(rcx)?;
+                a.cmp(rcx, r13)?;
+                a.jb(count)?;
+                a.set_label(&mut counted)?;
+                // Every expert: its first row, its calls moved there, the task counts of its two
+                // grids (as `route_rows`).
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, frame))),
+                )?;
+                a.mov(r11, qword_ptr(rax + field(offset_of!(CallFrame, counts))))?;
+                a.xor(r12d, r12d)?;
+                a.xor(r13d, r13d)?;
+                let mut expert_top = a.create_label();
+                a.set_label(&mut expert_top)?;
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, row_counts))),
+                )?;
+                a.mov(rbp, qword_ptr(rax + r12 * 8))?;
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, cursor))),
+                )?;
+                a.mov(qword_ptr(rax + r12 * 8), r13)?;
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, gate_up_calls))),
+                )?;
+                a.mov(r8, qword_ptr(rax + r12 * 8))?;
+                a.imul_3(r9, r13, a_row as i32)?;
+                a.add(
+                    r9,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, gathered))),
+                )?;
+                a.mov(qword_ptr(r8 + field(offset_of!(Bf16Call, activations))), r9)?;
+                a.imul_3(r9, r13, gate_up_out_row as i32)?;
+                a.add(
+                    r9,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, gate_up_out))),
+                )?;
+                a.mov(qword_ptr(r8 + field(offset_of!(Bf16Call, output))), r9)?;
+                a.mov(
+                    rax,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, down_calls))),
+                )?;
+                a.mov(r8, qword_ptr(rax + r12 * 8))?;
+                a.imul_3(r9, r13, down_in_row as i32)?;
+                a.add(
+                    r9,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, down_in))),
+                )?;
+                a.mov(qword_ptr(r8 + field(offset_of!(Bf16Call, activations))), r9)?;
+                a.imul_3(r9, r13, down_out_row as i32)?;
+                a.add(
+                    r9,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, down_out))),
+                )?;
+                a.mov(qword_ptr(r8 + field(offset_of!(Bf16Call, output))), r9)?;
+                for (tiles, grids) in [
+                    (gate_up_tiles, offset_of!(RouteRowsCall, gate_up_grids)),
+                    (down_tiles, offset_of!(RouteRowsCall, down_grids)),
+                ] {
+                    a.lea(rax, qword_ptr(rbp + (tiles.0 as i32 - 1)))?;
+                    a.xor(edx, edx)?;
+                    a.mov(rcx, tiles.0 as u64)?;
+                    a.div(rcx)?;
+                    a.imul_3(rax, rax, tiles.1 as i32)?;
+                    a.mov(rcx, qword_ptr(rbx + field(grids)))?;
+                    a.mov(rcx, qword_ptr(rcx + r12 * 8))?;
+                    a.mov(qword_ptr(r11 + rcx * 8), rax)?;
+                }
+                a.add(r13, rbp)?;
+                a.inc(r12)?;
+                a.cmp(r12, experts as i32)?;
+                a.jb(expert_top)?;
+                // Every (row, k) in order: its place among the rows of its expert.
+                a.imul_3(r13, r15, top_k as i32)?;
+                a.mov(
+                    rbp,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, cursor))),
+                )?;
+                a.mov(r10, qword_ptr(rbx + field(offset_of!(RouteRowsCall, ids))))?;
+                a.mov(
+                    r11,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, pos_out))),
+                )?;
+                let mut placed = a.create_label();
+                let mut place = a.create_label();
+                a.xor(ecx, ecx)?;
+                a.test(r13, r13)?;
+                a.je(placed)?;
+                a.set_label(&mut place)?;
+                a.mov(eax, dword_ptr(r10 + rcx * 4))?;
+                a.mov(r8, qword_ptr(rbp + rax * 8))?;
+                a.lea(r9, qword_ptr(r8 + 1))?;
+                a.mov(qword_ptr(rbp + rax * 8), r9)?;
+                a.mov(dword_ptr(r11 + rcx * 4), r8d)?;
+                a.inc(rcx)?;
+                a.cmp(rcx, r13)?;
+                a.jb(place)?;
+                a.set_label(&mut placed)?;
+                a.mov(
+                    rcx,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, total))),
+                )?;
+                a.mov(qword_ptr(rcx), r13)?;
+            }
+            RoutePart::Copy => {
+                a.imul_3(rax, r14, (4 * top_k) as i32)?;
+                a.mov(
+                    r11,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, pos_out))),
+                )?;
+                a.add(r11, rax)?;
+                a.imul_3(r13, r14, a_row as i32)?;
+                a.add(
+                    r13,
+                    qword_ptr(rbx + field(offset_of!(RouteRowsCall, source))),
+                )?;
+                for k in 0..top_k {
+                    a.mov(eax, dword_ptr(r11 + (4 * k) as i32))?;
+                    a.imul_3(rdi, rax, a_row as i32)?;
+                    a.add(
+                        rdi,
+                        qword_ptr(rbx + field(offset_of!(RouteRowsCall, gathered))),
+                    )?;
+                    a.mov(rsi, r13)?;
+                    a.mov(rcx, a_row as u64)?;
+                    a.rep().movsb()?;
+                }
+            }
+        }
+        a.add(rsp, frame_bytes as i32)?;
+        for reg in [r15, r14, r13, r12, rbp, rbx] {
+            a.pop(reg)?;
+        }
+        a.vzeroupper()?;
+        a.ret()?;
+        a.assemble(0)
+    };
+    unsafe { GeneratedKernel::new(build().map_err(err)?) }
+}
+
 /// Emit `(call: *const CombineRowsCall, row: usize)`:
 /// `out[row][d] = Σ_{k<top_k} weights[row·top_k + k] · rows[pos[row·top_k + k]][d]` over `dim`
 /// values (a multiple of 8), in the order and with the rounding of `combine`.
@@ -927,20 +1246,52 @@ pub fn combine_rows(dim: usize, top_k: usize) -> Result<GeneratedKernel, Executi
 /// then per eight values every product and every sum rounded to bf16 in the order of the module
 /// (`index_add_` into a bf16 zero vector, slot by slot).
 pub fn qwen_out(dim: usize, top_k: usize) -> Result<GeneratedKernel, ExecutionError> {
+    qwen_out_chunks(dim, top_k, 1)
+}
+
+/// [`qwen_out`] with each row split into `chunks` tasks of `dim / chunks` values
+/// (`Knobs::moe_out_chunks`, the decode's one row on several participants): `(call, task)`, task =
+/// row · chunks + chunk. Every task computes the shared expert's gate over the whole row as
+/// [`qwen_out`] does, then its values: the same bits.
+pub fn qwen_out_chunks(
+    dim: usize,
+    top_k: usize,
+    chunks: usize,
+) -> Result<GeneratedKernel, ExecutionError> {
     if dim == 0
         || !dim.is_multiple_of(8)
         || top_k == 0
         || top_k > MAX_TOP_K
         || i32::try_from(dim * 2 * top_k).is_err()
+        || chunks == 0
+        || !dim.is_multiple_of(8 * chunks)
     {
         return Err(ExecutionError(format!(
-            "no Qwen expert output of {top_k} rows of {dim}"
+            "no Qwen expert output of {top_k} rows of {dim} in {chunks} chunks"
         )));
     }
+    let piece = (dim / chunks * 2) as i32;
+    let frame = (8 * MAX_TOP_K + 16) as i32;
     let build = || -> Result<Vec<u8>, iced_x86::IcedError> {
         let mut a = CodeAssembler::new(64)?;
         a.set_prefer_vex(true);
-        a.sub(rsp, (8 * MAX_TOP_K) as i32)?;
+        a.sub(rsp, frame)?;
+        // [rsp + 8·MAX_TOP_K] = the first byte of the task's values, [+ 8] = the end.
+        if chunks > 1 {
+            a.mov(rax, rsi)?;
+            a.xor(edx, edx)?;
+            a.mov(rcx, chunks as u64)?;
+            a.div(rcx)?;
+            a.mov(rsi, rax)?;
+            a.imul_3(rdx, rdx, piece)?;
+            a.mov(qword_ptr(rsp + (8 * MAX_TOP_K) as i32), rdx)?;
+            a.add(rdx, piece)?;
+            a.mov(qword_ptr(rsp + (8 * MAX_TOP_K + 8) as i32), rdx)?;
+        } else {
+            a.mov(qword_ptr(rsp + (8 * MAX_TOP_K) as i32), 0)?;
+            a.mov(eax, (dim * 2) as u32)?;
+            a.mov(qword_ptr(rsp + (8 * MAX_TOP_K + 8) as i32), rax)?;
+        }
         a.imul_3(r9, rsi, (4 * top_k) as i32)?;
         a.mov(r10, qword_ptr(rdi + offset_of!(QwenOutCall, pos) as i32))?;
         a.add(r10, r9)?;
@@ -1030,7 +1381,7 @@ pub fn qwen_out(dim: usize, top_k: usize) -> Result<GeneratedKernel, ExecutionEr
         a.add(r9, r8)?;
         a.mov(r10, qword_ptr(rdi + offset_of!(QwenOutCall, x) as i32))?;
         a.add(r10, r8)?;
-        a.xor(ecx, ecx)?;
+        a.mov(rcx, qword_ptr(rsp + (8 * MAX_TOP_K) as i32))?;
         let mut top = a.create_label();
         a.set_label(&mut top)?;
         for k in 0..top_k {
@@ -1065,9 +1416,9 @@ pub fn qwen_out(dim: usize, top_k: usize) -> Result<GeneratedKernel, ExecutionEr
         a.vpackusdw(xmm1, xmm1, xmm2)?;
         a.vmovdqu(xmmword_ptr(r10 + rcx), xmm1)?;
         a.add(rcx, 16)?;
-        a.cmp(rcx, (dim * 2) as i32)?;
+        a.cmp(rcx, qword_ptr(rsp + (8 * MAX_TOP_K + 8) as i32))?;
         a.jb(top)?;
-        a.add(rsp, (8 * MAX_TOP_K) as i32)?;
+        a.add(rsp, frame)?;
         a.vzeroupper()?;
         a.ret()?;
         a.assemble(0)

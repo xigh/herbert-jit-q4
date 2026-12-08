@@ -117,6 +117,81 @@ pub struct ModelShape {
     /// Qwen3-VL: the layers after which an image block adds its deepstack vectors (3); 0
     /// elsewhere.
     pub deepstack_layers: usize,
+    /// `qwen4_moe`: the residual streams and the PLE (`schedule/qwen4.rs`); `None` elsewhere.
+    pub qwen4: Option<Qwen4Shape>,
+}
+
+/// What the scheduler reserves and compiles for a `qwen4_moe` model (`schedule/qwen4.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4Shape {
+    /// Residual streams (`hc_count`).
+    pub hc: usize,
+    /// Rows of the down projection of a mixer of the streams (`hc_lowrank`).
+    pub lowrank: usize,
+    /// Layers with a PLE (at most four).
+    pub ple_layers: usize,
+    /// Their indices, the first `ple_layers` entries.
+    pub ple_ids: [usize; 4],
+    /// Width of the n-gram embedding (`ple_embed_dim`).
+    pub ple_dim: usize,
+    /// Taps of the PLE's depthwise conv (`ple_conv_kernel_size`).
+    pub ple_taps: usize,
+    /// Its dilation (`ngram_size`).
+    pub ple_dilation: usize,
+    /// The DeltaNet's gated norm by `σ(z)` (`output_gate_type` `sigmoid`).
+    pub dn_sigmoid: bool,
+    /// The QSA indexer of the attention layers.
+    pub qsa: QsaShape,
+}
+
+/// Qwen4's QSA indexer (`Qwen4MoeTextQSAIndexer`): `heads` query heads and one key head of `dim`,
+/// the keys compressed by groups of `compress` tokens, `budget / compress` groups kept beyond
+/// `budget + compress − 1` positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QsaShape {
+    /// Query heads (`indexer_n_heads`).
+    pub heads: usize,
+    /// Head width (`indexer_head_dim`).
+    pub dim: usize,
+    /// Tokens kept beyond the dense part (`indexer_budget`).
+    pub budget: usize,
+    /// Tokens per group (`indexer_compress_ratio`).
+    pub compress: usize,
+}
+
+impl QsaShape {
+    /// The groups the top-k keeps.
+    pub fn groups(&self) -> usize {
+        self.budget / self.compress
+    }
+
+    /// The keys an attention row sees at most: the kept groups and the incomplete one (`budget +
+    /// compress − 1`).
+    pub fn selected_max(&self) -> usize {
+        self.groups() * self.compress + self.compress - 1
+    }
+
+    /// The u16 words of the compressed keys per position of the cache (`[capacity / compress][dim]`
+    /// f32 as `[capacity][2·dim / compress]` u16: what the K/V's row ranges carry,
+    /// `Runner::kv_rows`).
+    pub fn words_per_position(&self) -> usize {
+        2 * self.dim / self.compress
+    }
+}
+
+impl Qwen4Shape {
+    /// The index of `layer` among the PLE layers, `None` when it has none.
+    pub fn ple_index(&self, layer: usize) -> Option<usize> {
+        self.ple_ids[..self.ple_layers]
+            .iter()
+            .position(|&l| l == layer)
+    }
+
+    /// The f32 of one PLE layer's conv history: `(taps − 1) · dilation` values per channel of the
+    /// `hc · hidden`.
+    pub fn ple_history(&self, hidden: usize) -> usize {
+        self.hc * hidden * (self.ple_taps - 1) * self.ple_dilation
+    }
 }
 
 /// The experts of a `qwen3_5_moe` model: the block of [`MoeShape`] and how the route weighs them.
@@ -334,7 +409,11 @@ pub struct Budget {
 /// What has been unfused: nothing forces to **process** by 2048 what is
 /// **reserved** for 2048. This is now the role of [`prefill_pass`] ; this
 /// constant is now just a **reservation ceiling**.
-pub const DEFAULT_MAX_BATCH: usize = 2048;
+///
+/// 4 096 since 2026-12-07 (blocks of 4 096 measured for Qwen4 and Qwen3.6);
+/// the buffers are sized by the pass actually asked (`causal_batch_width`), so the default pass of
+/// 256 reserves the same.
+pub const DEFAULT_MAX_BATCH: usize = 4096;
 
 /// Lines processed **in one go** during prefill — to be
 /// distinguished from [`DEFAULT_MAX_BATCH`], which only
@@ -877,6 +956,64 @@ pub struct LayerWeights<'a> {
     pub qwen_moe: Option<QwenMoeLayerWeights<'a>>,
     /// LFM3 only.
     pub lfm3: Option<Lfm3LayerWeights<'a>>,
+    /// `qwen4_moe` only.
+    pub qwen4: Option<Qwen4LayerWeights<'a>>,
+}
+
+/// Qwen4: one gated mixer of the residual streams, borrowed.
+#[derive(Clone, Copy)]
+pub struct HyperWeights<'a> {
+    /// `hc_norm`, `[hc · hidden]` bf16.
+    pub norm: &'a [u16],
+    /// `input_mix_weight_down`, R16, `N = lowrank`, `K = hc · hidden`.
+    pub down: &'a [u16],
+    /// `block_inject_weight`, R16, `N = 16` (`hc` rows, zero-padded), `K = hc · hidden`; empty on
+    /// the model's last mixer.
+    pub inject: &'a [u16],
+    /// `input_mix_weight_up`, R16, `N = hc · hidden`, `K = lowrank`.
+    pub up: &'a [u16],
+}
+
+/// Qwen4: a layer's PLE, borrowed (its n-gram table is read on the host).
+#[derive(Clone, Copy)]
+pub struct Qwen4PleWeights<'a> {
+    /// `key_proj`, R16, `N = hc · hidden`, `K = ple_dim`.
+    pub key: &'a [u16],
+    /// `value_proj`, R16, `N = hidden`, `K = ple_dim`.
+    pub value: &'a [u16],
+    /// `norm_key`, `[hc · hidden]` bf16.
+    pub norm_key: &'a [u16],
+    /// `norm_query`, `[hc · hidden]` bf16.
+    pub norm_query: &'a [u16],
+    /// `norm_conv`, `[hc · hidden]` bf16.
+    pub norm_conv: &'a [u16],
+    /// `[hc · hidden][taps]` f32.
+    pub conv: &'a [f32],
+}
+
+/// Qwen4: what a layer adds, borrowed.
+#[derive(Clone, Copy)]
+pub struct Qwen4LayerWeights<'a> {
+    /// The mixer of the streams before the layer's mixer.
+    pub attn: HyperWeights<'a>,
+    /// The one before its MLP.
+    pub mlp: HyperWeights<'a>,
+    /// Its PLE, on the PLE layers.
+    pub ple: Option<Qwen4PleWeights<'a>>,
+    /// Its QSA indexer, on the attention layers.
+    pub indexer: Option<Qwen4IndexerWeights<'a>>,
+}
+
+/// Qwen4: an attention layer's QSA indexer (`self_attn.indexer`), borrowed.
+#[derive(Clone, Copy)]
+pub struct Qwen4IndexerWeights<'a> {
+    /// `index_qk_proj`, `[(heads + 1) · dim, hidden]`, R16 (int8 / 4-bit under `--int8` / `--q4`,
+    /// as every matrix of its shape).
+    pub qk: &'a [u16],
+    /// `q_layernorm`, `[dim]` bf16: the `(1 + w)` of its RMS norm.
+    pub q_norm: &'a [u16],
+    /// `k_layernorm`, as `q_norm`.
+    pub k_norm: &'a [u16],
 }
 
 /// What an LFM3 layer (`lfm3`) has beyond LFM2's, borrowed: `x += post_mixer_norm(mixer(norm(x)))`,
@@ -941,6 +1078,8 @@ struct HeadKernels {
 pub struct Scheduler {
     shape: ModelShape,
     buffers: Buffers,
+    /// Qwen4: the streams and the PLE (`schedule/qwen4.rs`); `None` elsewhere.
+    qwen4: Option<qwen4::Qwen4Buffers>,
     /// Maximum number of lines that buffers can hold.
     max_batch: usize,
     /// Length of a scores location, in f32.
@@ -1023,6 +1162,8 @@ pub(crate) use deltanet::{
 pub use deltanet::{spmd_attn_chain_team, spmd_elem_team};
 
 pub(crate) mod lowering;
+
+pub(crate) mod qwen4;
 
 pub mod vision;
 pub mod vision_qwen;

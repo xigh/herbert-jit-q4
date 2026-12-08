@@ -46,13 +46,13 @@
 //!   stores as is on such a machine (`q`, not `q + 128`: [`int8_signed_codes`],
 //!   `jit/int8.rs::int8_offset`): `|q|` (`vpabsb`) once per load, then per row `vpsignb p, a, q`
 //!   (the activation times the sign of `q`, zero where `q` is zero) and `vpmaddubsw p, |q|, p`: a
-//!   pair is `|q0|·a0' + |q1|·a1'` with `|q| ≤ 128` (the packer clamps to ±127, its padding rows are
-//!   `0`; `−128` would still give `|q| = 128` as an unsigned byte) and `|a| ≤ 127` (the quantizer,
-//!   `execution/int8.rs`), at most `2·128·127 = 32 512 < 32 767`: nothing saturates.
-//!   `vpmaddwd(ones)` + `vpaddd` as before. The sums are `Σ q·a` directly, so the epilogue skips the
-//!   `offset · Σ a` correction; the int32 sums are those of `vpdpbusd` minus the offset term, the
-//!   f32 epilogue the same instructions, the output the same bits (test `int8_ymm_bits`). The same
-//!   step on offset codes, with `q = u ^ 0x80` (`vpxor`) per load, is the test form
+//!   pair is `|q0|·a0' + |q1|·a1'` with `|q| ≤ 128` (the packer clamps to ±127, its padding rows
+//!   are `0`; `−128` would still give `|q| = 128` as an unsigned byte) and `|a| ≤ 127` (the
+//!   quantizer, `execution/int8.rs`), at most `2·128·127 = 32 512 < 32 767`: nothing saturates.
+//!   `vpmaddwd(ones)` + `vpaddd` as before. The sums are `Σ q·a` directly, so the epilogue skips
+//!   the `offset · Σ a` correction; the int32 sums are those of `vpdpbusd` minus the offset term,
+//!   the f32 epilogue the same instructions, the output the same bits (test `int8_ymm_bits`). The
+//!   same step on offset codes, with `q = u ^ 0x80` (`vpxor`) per load, is the test form
 //!   `Avx2SignXor`: the same bits from the other packing (test `int8_signed_pack_same_bits`).
 //! * int8, `HERBERT_INT8_AVX2_SAT=1` ([`YmmDot::Avx2`]): the former step, `vpmaddubsw` on `u = q +
 //!   128` + `vpmaddwd(ones)` + `vpaddd`: the pair saturates (above), as in the SSE4.2 kernel. Kept
@@ -337,6 +337,12 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         asm.vmovd(XMM[11], eax)?;
         asm.vpbroadcastd(mask, XMM[11])?;
     }
+    // `q4.scale16=2`: the scales after the codes of the block's groups, in `rax` (free once the
+    // constants are made).
+    let s16 = if q4 { spec.opts.neon.q4_s16 } else { 0 };
+    if s16 == 2 {
+        asm.lea(rax, qword_ptr(rsi + (groups * 256) as i32))?;
+    }
     let mut top = asm.create_label();
     asm.mov(ecx, groups as u32)?;
     asm.set_label(&mut top)?;
@@ -409,9 +415,35 @@ fn assemble_ymm(spec: &MicroKernelSpec, dot: YmmDot) -> std::result::Result<Vec<
         asm.add(rsi, 512)?;
     }
     // The scales of `W`, then per row: remove the offset, int32 to f32, · scale of `A`, accumulate.
-    asm.vmovups(w0, ymmword_ptr(rsi))?;
-    asm.vmovups(w1, ymmword_ptr(rsi + 32))?;
-    asm.add(rsi, 64)?;
+    // `q4.scale16`: their high 16 bits, widened (`vpmovzxwd` then `vpslld 16`): the same f32.
+    match s16 {
+        0 => {
+            asm.vmovups(w0, ymmword_ptr(rsi))?;
+            asm.vmovups(w1, ymmword_ptr(rsi + 32))?;
+            asm.add(rsi, 64)?;
+        }
+        1 => {
+            asm.vpmovzxwd(w0, xmmword_ptr(rsi))?;
+            asm.vpmovzxwd(w1, xmmword_ptr(rsi + 16))?;
+            asm.add(rsi, 32)?;
+        }
+        _ => {
+            asm.vpmovzxwd(w0, xmmword_ptr(rax))?;
+            asm.vpmovzxwd(w1, xmmword_ptr(rax + 16))?;
+            asm.add(rax, 32)?;
+        }
+    }
+    if s16 != 0 {
+        // `signed_max`, then its eighth negated: the packer's `signed_max / -8`
+        // (`int8::Q4_S16_GROUP_BYTES`).
+        asm.vpslld(w0, w0, 16u32)?;
+        asm.vpslld(w1, w1, 16u32)?;
+        asm.mov(r9d, (-0.125f32).to_bits())?;
+        asm.vmovd(XMM[10], r9d)?;
+        asm.vpbroadcastd(t, XMM[10])?;
+        asm.vmulps(w0, w0, t)?;
+        asm.vmulps(w1, w1, t)?;
+    }
     let (u, v) = (YMM[12], YMM[13]);
     for i in 0..mr {
         if dot == YmmDot::Avx2Words {
@@ -501,6 +533,24 @@ fn assemble_zmm(spec: &MicroKernelSpec) -> std::result::Result<Vec<u8>, IcedErro
         asm.mov(eax, 0x0f0f_0f0fu32)?;
         asm.vpbroadcastd(mask, eax)?;
     }
+    // `q4.scale16=2`: the scales after the codes of the block's groups, in `rax` (free once the
+    // mask is made).
+    let s16 = if q4 { spec.opts.neon.q4_s16 } else { 0 };
+    if s16 == 2 {
+        asm.lea(rax, qword_ptr(rsi + (groups * 256) as i32))?;
+    }
+    // `q4.scale16`: −1/8, in the int32 accumulator of a row the tile does not have (below
+    // `ZMM_ROWS` rows), else made again in each group's first weight register, free once the
+    // group's products are done.
+    let eighth = if mr < ZMM_ROWS {
+        iacc(ZMM_ROWS - 1)
+    } else {
+        w(0)
+    };
+    if s16 != 0 && mr < ZMM_ROWS {
+        asm.mov(r11d, (-0.125f32).to_bits())?;
+        asm.vpbroadcastd(eighth, r11d)?;
+    }
     let mut top = asm.create_label();
     asm.mov(ecx, groups as u32)?;
     asm.set_label(&mut top)?;
@@ -525,8 +575,33 @@ fn assemble_zmm(spec: &MicroKernelSpec) -> std::result::Result<Vec<u8>, IcedErro
         }
     }
     let wbytes = if q4 { 256 } else { 512 };
-    asm.vmovups(ws, zmmword_ptr(rsi + wbytes))?;
-    asm.add(rsi, wbytes + 64)?;
+    // `q4.scale16`: the high 16 bits of the scales, widened (`vpmovzxwd` then `vpslld 16`): the
+    // same f32.
+    match s16 {
+        0 => {
+            asm.vmovups(ws, zmmword_ptr(rsi + wbytes))?;
+            asm.add(rsi, (wbytes + 64) as i32)?;
+        }
+        1 => {
+            asm.vpmovzxwd(ws, ymmword_ptr(rsi + wbytes))?;
+            asm.add(rsi, (wbytes + 32) as i32)?;
+        }
+        _ => {
+            asm.vpmovzxwd(ws, ymmword_ptr(rax))?;
+            asm.add(rsi, wbytes as i32)?;
+            asm.add(rax, 32)?;
+        }
+    }
+    if s16 != 0 {
+        // `signed_max`, then its eighth negated: the packer's `signed_max / -8`
+        // (`int8::Q4_S16_GROUP_BYTES`).
+        asm.vpslld(ws, ws, 16u32)?;
+        if mr == ZMM_ROWS {
+            asm.mov(r11d, (-0.125f32).to_bits())?;
+            asm.vpbroadcastd(eighth, r11d)?;
+        }
+        asm.vmulps(ws, ws, eighth)?;
+    }
     for i in 0..mr {
         asm.vpbroadcastd(t, dword_ptr(r10 + row(i, 4)))?;
         asm.vpslld(t, t, if q4 { 3u32 } else { 7u32 })?;

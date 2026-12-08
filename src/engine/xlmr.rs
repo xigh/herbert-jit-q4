@@ -402,14 +402,28 @@ impl XlmrEngine {
             ));
         }
         crate::pool::power::opt_out_of_power_throttling();
+        let dir = crate::model::loader::resolve_model_dir(dir)?;
+        let c = XlmrConfig::from_dir(&dir)?;
+        // The importance file (searched Q4 scales) known before the knobs: its scales are not on
+        // `Q4_0`'s grid, so `q4.scale16` (16-bit scales, the grid's only) is off for this
+        // engine, whatever the weights' order.
+        let n = &tuning.kernels.neon;
+        let searched = if n.w_int8 && n.w_q4 && n.q4_grid8 {
+            Importance::load(&dir, &c)
+        } else {
+            None
+        };
+        let mut tuning = tuning.clone();
+        if searched.is_some() && tuning.kernels.q4_scale16 != 0 {
+            tuning.kernels.q4_scale16 = 0;
+            eprintln!("[xlmr] searched Q4 scales: q4.scale16=0 (f32 scales)");
+        }
         tuning.install()?;
         if threads > 0 {
             crate::pool::thread_pool::configure_global_pool(threads)
                 .map_err(|e| HerbertError::Backend(format!("thread pool: {e}")))?;
         }
         let t0 = Instant::now();
-        let dir = crate::model::loader::resolve_model_dir(dir)?;
-        let c = XlmrConfig::from_dir(&dir)?;
         let (h, nh, inter) = (c.hidden, c.heads, c.inter);
         if nh == 0 || h % nh != 0 || (h / nh) % 32 != 0 || h % 32 != 0 || inter % 32 != 0 {
             return Err(HerbertError::Config(format!(
@@ -420,11 +434,7 @@ impl XlmrEngine {
         let q4_grid8 = crate::jit::int8::gemm(h, h)
             && crate::jit::int8::q4_for(h)
             && crate::jit::knobs::knobs().neon.q4_grid8;
-        let importance = if q4_grid8 {
-            Importance::load(&dir, &c)
-        } else {
-            None
-        };
+        let importance = if q4_grid8 { searched } else { None };
         // The pool only when the search runs: created here, before the grid's serial packing, it
         // made that packing 4.83–4.90 s instead of 4.17–4.19 (Ryzen 9 9900X, measured; the
         // cause not measured).

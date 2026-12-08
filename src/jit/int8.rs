@@ -54,11 +54,153 @@ pub const GROUP_BYTES: usize = 16 * GROUP + 16 * 4;
 /// The same with 4-bit codes: 256 bytes and sixteen f32 scales.
 pub const Q4_GROUP_BYTES: usize = 16 * GROUP / 2 + 16 * 4;
 
+/// x86-64, `--tune q4.scale16=1|2` (`Knobs::q4_scale16`, 1 by default): the sixteen scales of a Q4
+/// group on 16 bits (a group of [`Q4_S16_GROUP_BYTES`] = 288 bytes instead of 320). Under the grid
+/// of `Q4_0` (`q4_grid8`, the default) a scale is `signed_max / -8`, `signed_max` a bf16 weight:
+/// the group stores that bf16 (−0 for a group of zeros, so that the kernel's product is +0 as the
+/// stored scale), and the kernel widens it (`vpmovzxwd`, `vpslld 16`) and multiplies it by −1/8
+/// (`vmulps`): the same correctly rounded quotient as the packer's division, sub-normal ones
+/// included (no FTZ / DAZ in this engine), so the same f32 scale and the same bits, whatever the
+/// weights. (Storing the high half of the f32 scale instead loses the low bits of a sub-normal
+/// quotient: Qwen3.6-35B-A3B has such a group in an expert's gate-up.) Form 1: a group is its 256
+/// bytes of codes then its 32 bytes of scales, one after the other; form 2: an R16 block is the
+/// codes of all its groups (`groups × 256`, each group's codes on 64 bytes), then the scales of all
+/// its groups (`groups × 32`). Both have the block stride `groups × 288`.
+pub const Q4_S16_GROUP_BYTES: usize = 16 * GROUP / 2 + 16 * 2;
+
+/// Q4 matrices narrowed to 16-bit scales since [`q4_s16_count_reset`] (the load's log).
+static S16_NARROWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `q4.scale16` asked and possible on this process: x86-64, Q4 weights on the grid of `Q4_0`, not
+/// the SSE4.2 kernel. An engine whose Q4 scales are searched instead of taken on the grid
+/// (`pack_q4_weighted`: XLM-R with an importance file, the bidirectional LFM2 under
+/// `HERBERT_LFM2_Q4_SEARCH=1`) installs its knobs with `q4_scale16 = 0`.
+pub fn q4_s16_enabled() -> u8 {
+    let k = crate::jit::knobs::knobs();
+    if X86 && k.neon.w_q4 && k.neon.q4_grid8 && !k.neon.w_sse42 && k.q4_scale16 <= 2 {
+        k.q4_scale16
+    } else {
+        0
+    }
+}
+
+/// The form of the Q4 scales of an `n × k` projection (0: f32, 1 or 2: 16 bits, module
+/// [`Q4_S16_GROUP_BYTES`]): the knob for every projection that takes Q4, a function of the knobs
+/// and the shape only (the packer and the plan agree whatever the order the weights are packed in).
+pub fn q4_s16(n: usize, k: usize) -> u8 {
+    if gemm(n, k) && q4_for(n) {
+        q4_s16_enabled()
+    } else {
+        0
+    }
+}
+
+/// Starts the count of [`q4_s16_report`] (`Engine::load`, before the weights).
+pub fn q4_s16_count_reset() {
+    S16_NARROWED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The load's log line under `q4.scale16`.
+pub fn q4_s16_report() -> Option<String> {
+    let form = q4_s16_enabled();
+    (form != 0).then(|| {
+        format!(
+            "q4.scale16={form}: {} Q4 matrices with 16-bit scales",
+            S16_NARROWED.load(std::sync::atomic::Ordering::Relaxed)
+        )
+    })
+}
+
+/// The 16-bit scale of a group of 32 bf16 weights under the grid (module [`Q4_S16_GROUP_BYTES`]):
+/// its `signed_max` as bf16 bits, −0 (0x8000) for a group of zeros.
+pub fn q4_s16_scale(w: &[u16]) -> u16 {
+    let f = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    let signed_max = w
+        .iter()
+        .map(|&x| f(x))
+        .fold(0.0f32, |m, v| if v.abs() > m.abs() { v } else { m });
+    if signed_max == 0.0 {
+        0x8000
+    } else {
+        (signed_max.to_bits() >> 16) as u16
+    }
+}
+
+/// [`pack`]'s Q4 bytes (`pack_q4`'s layout, f32 scales) of the row-major bf16 matrix `data` (`n ×
+/// k`) narrowed to the form `form` (1 or 2): the codes moved, each scale replaced by
+/// [`q4_s16_scale`] of its group's weights; `None` when a scale is not that one's eighth, negated
+/// (a scale off the grid: `--q4-grid7`, a searched one), the caller keeping the f32 form.
+pub fn q4_narrow(bytes: &[u8], data: &[u16], n: usize, k: usize, form: u8) -> Option<Vec<u8>> {
+    let groups = k / GROUP;
+    let blocks = n.div_ceil(16);
+    let (from, to) = (groups * Q4_GROUP_BYTES, groups * Q4_S16_GROUP_BYTES);
+    if bytes.len() != blocks * from || data.len() != n * k || !(1..=2).contains(&form) {
+        return None;
+    }
+    let mut out = vec![0u8; blocks * to];
+    for b in 0..blocks {
+        for g in 0..groups {
+            let src = b * from + g * Q4_GROUP_BYTES;
+            let (codes, scales) = if form == 1 {
+                (
+                    b * to + g * Q4_S16_GROUP_BYTES,
+                    b * to + g * Q4_S16_GROUP_BYTES + 256,
+                )
+            } else {
+                (b * to + g * 256, b * to + groups * 256 + g * 32)
+            };
+            out[codes..codes + 256].copy_from_slice(&bytes[src..src + 256]);
+            for lane in 0..16 {
+                let row = b * 16 + lane;
+                let stored = f32::from_le_bytes(
+                    bytes[src + 256 + 4 * lane..src + 260 + 4 * lane]
+                        .try_into()
+                        .unwrap(),
+                );
+                // Rows past `n`: zero codes and a zero scale, as the packer leaves them.
+                let half = if row < n {
+                    q4_s16_scale(&data[row * k + g * GROUP..row * k + (g + 1) * GROUP])
+                } else {
+                    0x8000
+                };
+                // What the kernel computes from it, against what the packer stored.
+                if (f32::from_bits(u32::from(half) << 16) * -0.125).to_bits() != stored.to_bits() {
+                    return None;
+                }
+                out[scales + 2 * lane..scales + 2 * lane + 2].copy_from_slice(&half.to_le_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// [`pack`]'s bytes of the row-major bf16 matrix `data` (`n × k`) in the form the kernels of its
+/// shape read: narrowed by [`q4_narrow`] to the form `form` when not 0 ([`q4_s16`] of the shape, or
+/// of the shape it will be stacked into). On the grid every scale narrows (`signed_max · (−1/8)` is
+/// the packer's quotient); a scale off it cannot reach here (the knob is off for the searched
+/// scales), and would keep the matrix f32 and its kernel then refuse its length.
+pub fn pack_form(data: &[u16], n: usize, k: usize, form: u8) -> Vec<u8> {
+    let bytes = pack(data, n, k);
+    if form == 0 || !q4_for(n) {
+        return bytes;
+    }
+    match q4_narrow(&bytes, data, n, k, form) {
+        Some(out) => {
+            S16_NARROWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out
+        }
+        None => bytes,
+    }
+}
+
 /// Are the weights of a projection of `n` rows 4-bit (`--q4`; the head stays int8 with
 /// `--q4-head-int8`)?
 pub fn q4_for(n: usize) -> bool {
-    let neon = crate::jit::knobs::knobs().neon;
-    neon.w_q4 && !(neon.q4_head_int8 && n > 100_000)
+    let k = crate::jit::knobs::knobs();
+    let neon = k.neon;
+    // `Knobs::int8_n`: the projections of that width stay int8 under `--q4` (Qwen4's QSA indexer,
+    // `qsa.quant=8`).
+    neon.w_q4 && !(neon.q4_head_int8 && n > 100_000) && !(k.int8_n != 0 && n == k.int8_n)
 }
 
 /// Bytes of one group of one R16 block.
@@ -134,12 +276,22 @@ pub const fn block_bytes(k: usize, q4: bool) -> usize {
     k / GROUP * group_bytes(q4)
 }
 
+/// Bytes of one R16 block of `k` values per row, with the form `s16` of the Q4 scales ([`q4_s16`];
+/// ignored for int8).
+pub const fn block_bytes_s16(k: usize, q4: bool, s16: u8) -> usize {
+    if q4 && s16 != 0 {
+        k / GROUP * Q4_S16_GROUP_BYTES
+    } else {
+        block_bytes(k, q4)
+    }
+}
+
 /// Elements (u16) the packed weights of an `n × k` projection hold, in the int8 form or the
 /// bf16/f16 one.
 pub fn weight_len(n: usize, k: usize) -> usize {
     let blocks = n.div_ceil(16);
     if gemm(n, k) {
-        blocks * block_bytes(k, q4_for(n)) / 2
+        blocks * block_bytes_s16(k, q4_for(n), q4_s16(n, k)) / 2
     } else {
         blocks * k.div_ceil(2) * 32
     }

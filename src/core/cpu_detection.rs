@@ -146,13 +146,20 @@ fn count_physical_top_class_cores_windows() -> usize {
 /// (`Tuning::decode_workers`) — measured on the M3 Ultra, pool of 20, three
 /// interleaved repetitions: 27.37 tokens/s at 20, 27.57 at 8, 27.53
 /// at 12, **27.69 at 16** (26.56 → 27.09 after a 1 666-token prompt), the
-/// prefill unchanged (244 tokens/s). Elsewhere, `None`: the whole pool.
+/// prefill unchanged (244 tokens/s). On x86-64, eight (at most the pool; the prefill keeps every
+/// thread): measured on a Ryzen 9 9900X (pool of 12), three interleaved rounds,
+/// Qwen4-35B-A3B --q4, 1 184 / 4 000 tokens: 18.29 / 17.31 tokens/s at 12, 18.48 / 17.63 at 8, the
+/// same bits; Qwen3.6-35B-A3B 21.09 / 19.61 at 12, 21.00 / 19.86 at 8 (chosen
+/// 2026-12-07). Elsewhere, `None`: the whole pool.
 pub fn default_decode_workers() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         if let Some(p) = crate::core::isa::cores_of_level(0) {
             return decode_workers_for(p);
         }
+    }
+    if cfg!(target_arch = "x86_64") {
+        return Some(8);
     }
     None
 }

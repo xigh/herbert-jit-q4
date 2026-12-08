@@ -67,6 +67,8 @@ impl PackedBf16R16Weight {
             || crate::jit::int8::gemm(b.n, b.k) != crate::jit::int8::gemm(n, a.k)
             || crate::jit::int8::q4_for(a.n) != crate::jit::int8::q4_for(n)
             || crate::jit::int8::q4_for(b.n) != crate::jit::int8::q4_for(n)
+            || crate::jit::int8::q4_s16(a.n, a.k) != crate::jit::int8::q4_s16(n, a.k)
+            || crate::jit::int8::q4_s16(b.n, b.k) != crate::jit::int8::q4_s16(n, a.k)
             || a.data_r16.len() != words(a)
             || b.data_r16.len() != words(b)
         {
@@ -100,8 +102,8 @@ impl PackedBf16R16Weight {
         }
         if crate::jit::int8::gemm(n, k) {
             // `--int8`: int8 groups with f32 scales (`jit/int8.rs`); the u16 vector holds the
-            // bytes.
-            let bytes = crate::jit::int8::pack(data, n, k);
+            // bytes. `q4.scale16`: the Q4 scales on 16 bits (`int8::pack_form`).
+            let bytes = crate::jit::int8::pack_form(data, n, k, crate::jit::int8::q4_s16(n, k));
             let words: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
@@ -117,6 +119,73 @@ impl PackedBf16R16Weight {
             });
         }
         Self::pack_bf16(data, n, k)
+    }
+
+    /// The int8 / Q4 form of `--int8` / `--q4` whatever the width (`jit::int8::pack`), for a matrix
+    /// of a few rows that [`Self::stack_int8`] puts after another (Qwen4's injection,
+    /// `Knobs::qwen4_inject_q4`).
+    pub fn pack_int8_forced(data: &[BF16], n: usize, k: usize) -> Result<Self> {
+        if n.checked_mul(k) != Some(data.len())
+            || !k.is_multiple_of(crate::jit::int8::GROUP)
+            || !n.is_multiple_of(ROWS_INTERLEAVED)
+        {
+            return Err(HerbertError::ModelLoad(format!(
+                "int8 pack: {} elements for N={n} K={k}",
+                data.len()
+            )));
+        }
+        // In the form of the projection it is stacked into (`Knobs::qwen4_inject_q4` puts these
+        // rows after a mixer's `down`): `q4.scale16`'s form for every Q4 projection
+        // (`int8::q4_s16`), whatever its width.
+        let bytes = crate::jit::int8::pack_form(data, n, k, crate::jit::int8::q4_s16_enabled());
+        let words: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(Self {
+            data_r16: HugeVec::from_vec(words),
+            n,
+            k,
+            k_even: k,
+            n_blocks: n.div_ceil(ROWS_INTERLEAVED),
+        })
+    }
+
+    /// `[a; b]` of two matrices both in the int8 / Q4 form (`a` taking it at its width, `b` by
+    /// [`Self::pack_int8_forced`]): their blocks of rows end to end.
+    pub fn stack_int8(a: &Self, b: &Self) -> Result<Self> {
+        let n = a.n + b.n;
+        let words = |w: &Self| {
+            w.n.div_ceil(16)
+                * crate::jit::int8::block_bytes_s16(
+                    w.k,
+                    crate::jit::int8::q4_for(n),
+                    crate::jit::int8::q4_s16(n, w.k),
+                )
+                / 2
+        };
+        if a.k != b.k
+            || !a.n.is_multiple_of(16)
+            || !crate::jit::int8::gemm(a.n, a.k)
+            || !crate::jit::int8::gemm(n, a.k)
+            || a.data_r16.len() != words(a)
+            || b.data_r16.len() != words(b)
+        {
+            return Err(HerbertError::ModelLoad(format!(
+                "int8 stack: [{}, {}] on [{}, {}] cannot be put end to end",
+                a.n, a.k, b.n, b.k
+            )));
+        }
+        let mut data = Vec::with_capacity(a.data_r16.len() + b.data_r16.len());
+        data.extend_from_slice(&a.data_r16);
+        data.extend_from_slice(&b.data_r16);
+        Ok(Self {
+            data_r16: HugeVec::from_vec(data),
+            n,
+            k: a.k,
+            k_even: a.k_even,
+            n_blocks: n.div_ceil(ROWS_INTERLEAVED),
+        })
     }
 
     /// [`Self::pack_from_row_major_r16_only`] in bf16 whatever `--int8` says (the f16 form under

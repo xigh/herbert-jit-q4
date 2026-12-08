@@ -20,7 +20,7 @@ fn err(e: impl std::fmt::Display) -> ExecutionError {
     ExecutionError(e.to_string())
 }
 #[derive(Clone, Copy)]
-pub(super) struct Buffer {
+pub(crate) struct Buffer {
     pub(super) ptr: *mut u16,
     pub(super) len: usize,
 }
@@ -90,6 +90,12 @@ pub(crate) struct LayerMount {
     /// The layer appends its keys and values to the cache (false: it reads another layer's, Gemma
     /// 4).
     pub write: bool,
+    /// Qwen4's QSA indexer: the layer's compressed keys and the raw keys of its incomplete group
+    /// (f32), the RoPE tables in f32; null elsewhere.
+    pub qsa_keys: *mut f32,
+    pub qsa_tail: *mut f32,
+    pub cos_f32: *const f32,
+    pub sin_f32: *const f32,
 }
 
 #[derive(Clone, Copy)]
@@ -168,7 +174,7 @@ pub(super) fn binary(
 }
 /// The team of the row-wise RMS norms and residual additions: the whole team
 /// under `Knobs::elem_team`, one task per row, participant zero otherwise.
-fn elem_team(workers: usize) -> (usize, usize) {
+pub(super) fn elem_team(workers: usize) -> (usize, usize) {
     if super::spmd_elem_team() {
         (
             workers,
@@ -274,7 +280,7 @@ fn packed_input(
 /// quantizing node, emitted for the first group of projections on `x` (`Pack::Into`) and again for
 /// a later one (`Pack::Already`) when no earlier group on `x` had an int8 projection to quantize
 /// for.
-fn quantized_input(
+pub(super) fn quantized_input(
     builder: &mut Builder,
     x: Buffer,
     k: usize,
@@ -298,12 +304,30 @@ fn quantized_input(
             rows: &raw const builder.frame.rows,
         });
         builder.label("quantize-activations");
+        // `Knobs::quant_chunk` (x86-64): one row split into chunks of about that many values, on
+        // several participants.
+        let groups = k / crate::jit::int8::GROUP;
+        let target = crate::jit::knobs::knobs().quant_chunk;
+        let chunks = if builder.batch == 1 && target > 0 && cfg!(target_arch = "x86_64") {
+            let want = (k / target).clamp(1, groups.max(1));
+            (1..=want)
+                .rev()
+                .find(|c| groups.is_multiple_of(*c))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let kernel = if chunks > 1 {
+            Native::int8_quantize_chunks(k, chunks)?
+        } else {
+            Native::int8_quantize(k)?
+        };
         builder.grid(
-            Native::int8_quantize(k)?,
+            kernel,
             binding(&[(call as u64, 0), (0, 1)], &[]),
             TaskGrid {
                 rows_per_task: 1,
-                tasks_per_tile: 1,
+                tasks_per_tile: chunks,
                 last_block_only: false,
             },
             workers,
@@ -395,10 +419,17 @@ pub(super) fn projections(
         }
         None
     };
-    // AArch64 only: the x86 target has no fused projection node.
-    let fuse = cfg!(target_arch = "aarch64")
+    // AArch64 (`fuse_projections`); x86-64 (`Knobs::x86_fuse_bf16`), a block of one row (the
+    // decode), at most sixteen.
+    let x86_fuse = cfg!(target_arch = "x86_64")
+        && crate::jit::knobs::knobs().x86_fuse_bf16
+        && builder.batch == 1
+        && outputs.len() > 1
+        && outputs.len() <= 16;
+    let fuse = (cfg!(target_arch = "aarch64")
         && crate::jit::knobs::knobs().fuse_projections
-        && outputs.len() > 1;
+        && outputs.len() > 1)
+        || x86_fuse;
     let mut parts: Vec<(
         std::sync::Arc<crate::jit::compile::CompiledGemm>,
         ex::abi::Bf16Call,
@@ -453,7 +484,17 @@ pub(super) fn projections(
         )?;
     }
     if fuse {
-        fused_projections(builder, "bf16-projection", &parts, workers, par_m1)?;
+        fused_projections(
+            builder,
+            if x86_fuse {
+                "bf16-projection-fused"
+            } else {
+                "bf16-projection"
+            },
+            &parts,
+            workers,
+            par_m1,
+        )?;
     }
     Ok(())
 }
@@ -470,14 +511,24 @@ fn fused_projections(
     workers: usize,
     par_m1: bool,
 ) -> std::result::Result<(), ExecutionError> {
-    if parts.len() > 4 {
-        return Err(ExecutionError(
-            "a fused projection node takes at most four parts".into(),
-        ));
+    let max_parts = if cfg!(target_arch = "x86_64") { 16 } else { 4 };
+    if parts.len() > max_parts {
+        return Err(ExecutionError(format!(
+            "a fused projection node takes at most {max_parts} parts"
+        )));
     }
+    // x86-64: a block of one row may mix tile heights; `Builder::prefetch_next` adds the
+    // prefetching tasks.
+    let one_row = cfg!(target_arch = "x86_64") && builder.batch == 1;
+    let (prefetch, prefetch_bytes, prefetch_tasks) = match builder.prefetch_next.take() {
+        Some((p, n, t)) if cfg!(target_arch = "x86_64") && t > 0 && n > 0 => (p, n, t),
+        _ => (std::ptr::null(), 0, 0),
+    };
     let mut multi = ex::abi::Bf16MultiCall {
-        calls: [parts[0].1; 4],
+        calls: [parts[0].1; 16],
         count: parts.len(),
+        prefetch,
+        prefetch_bytes,
     };
     for (i, (_, call)) in parts.iter().enumerate() {
         multi.calls[i] = *call;
@@ -485,19 +536,98 @@ fn fused_projections(
     let call = builder.keep(multi);
     let kernels: Vec<&crate::jit::compile::CompiledGemm> =
         parts.iter().map(|(k, _)| k.as_ref()).collect();
-    let tasks: usize = kernels.iter().map(|k| k.n_tile_count()).sum();
+    let tasks: usize = kernels.iter().map(|k| k.n_tile_count()).sum::<usize>() + prefetch_tasks;
+    let kernel = if one_row || prefetch_tasks > 0 {
+        Native::bf16_multi_tile_selector_with(&kernels, one_row, prefetch_tasks)?
+    } else {
+        Native::bf16_multi_tile_selector(&kernels)?
+    };
     builder.label(label);
     builder.grid(
-        Native::bf16_multi_tile_selector(&kernels)?,
+        kernel,
         binding(&[(call as u64, 0), (0, 1)], &[]),
         TaskGrid {
-            rows_per_task: kernels[0].tile().mr,
+            rows_per_task: if one_row { 1 } else { kernels[0].tile().mr },
             tasks_per_tile: tasks,
             last_block_only: false,
         },
         workers,
         if par_m1 { workers } else { 1 },
     )
+}
+
+/// The router of a block of rows (`abi::RouteRowsCall` at `call`): one task, or under
+/// `Knobs::moe_route_split` (x86-64) its three nodes, the rows' selections and copies on the team.
+fn route_rows_nodes(
+    builder: &mut Builder,
+    spec: ex::abi::RouteRowsSpec,
+    call: u64,
+    team: (usize, usize),
+) -> std::result::Result<(), ExecutionError> {
+    if cfg!(target_arch = "x86_64") && crate::jit::knobs::knobs().moe_route_split {
+        use ex::abi::RoutePart;
+        let rows = TaskGrid {
+            rows_per_task: 1,
+            tasks_per_tile: 1,
+            last_block_only: false,
+        };
+        builder.label("moe-route-select-rows");
+        builder.grid(
+            Native::moe_route_rows_part(spec, RoutePart::Select)?,
+            binding(&[(call, 0), (0, 1)], &[]),
+            rows,
+            team.0,
+            team.1,
+        )?;
+        builder.label("moe-route-rows");
+        builder.once(
+            Native::moe_route_rows_part(spec, RoutePart::Place)?,
+            binding(&[(call, 0)], &[]),
+        )?;
+        builder.label("moe-route-copy-rows");
+        return builder.grid(
+            Native::moe_route_rows_part(spec, RoutePart::Copy)?,
+            binding(&[(call, 0), (0, 1)], &[]),
+            rows,
+            team.0,
+            team.1,
+        );
+    }
+    builder.label("moe-route-rows");
+    builder.once(Native::moe_route_rows(spec)?, binding(&[(call, 0)], &[]))
+}
+
+/// `Knobs::qwen4_prefetch_mixer` (x86-64, Qwen4's decode): the ranges a node that does not read
+/// DRAM much (the attention, the DeltaNet's recurrence) prefetches on `tasks` extra tasks: the
+/// layer's MLP mixer of the streams (`down`, `inject`, `up`), split among the tasks by bytes.
+/// `None` when off.
+pub(super) fn mixer_prefetch(
+    batch: usize,
+    w: &LayerWeights<'_>,
+) -> Option<(usize, Vec<(u64, usize, usize)>)> {
+    let tasks = crate::jit::knobs::knobs().qwen4_prefetch_mixer;
+    if batch != 1 || tasks == 0 || !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let m = &w.qwen4.as_ref()?.mlp;
+    let parts: Vec<(u64, usize)> = [m.down, m.inject, m.up]
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| (p.as_ptr() as u64, std::mem::size_of_val(*p)))
+        .collect();
+    let total: usize = parts.iter().map(|p| p.1).sum();
+    let mut ranges = Vec::new();
+    let mut used = 0;
+    for (i, &(a, b)) in parts.iter().enumerate() {
+        let t = if i + 1 == parts.len() {
+            tasks.saturating_sub(used).max(1)
+        } else {
+            (tasks * b / total.max(1)).max(1)
+        };
+        used += t;
+        ranges.push((a, b, t));
+    }
+    Some((ranges.iter().map(|r| r.2).sum(), ranges))
 }
 
 pub(super) fn projections_f32(
@@ -519,15 +649,45 @@ pub(super) fn projections_f32(
         }
         None
     };
-    // AArch64 only: the x86 target has no fused projection node.
-    let fuse = cfg!(target_arch = "aarch64")
+    // AArch64 (`fuse_projections`), x86-64 (`Knobs::x86_fuse`, when the tiles share their height:
+    // checked below).
+    let x86_fuse = cfg!(target_arch = "x86_64")
+        && (if builder.batch == 1 {
+            crate::jit::knobs::knobs().x86_fuse
+        } else {
+            crate::jit::knobs::knobs().x86_fuse_rows
+        })
+        && (outputs.len() > 1 || builder.prefetch_next.is_some())
+        && (builder.batch == 1 || {
+            let mrs: Vec<usize> = outputs
+                .iter()
+                .map(|o| {
+                    crate::jit::arch::gemm_plan(GemmShape { k, n: o.n }, builder.batch)
+                        .tile
+                        .mr
+                })
+                .collect();
+            mrs.iter().all(|&m| m == mrs[0])
+        });
+    if !x86_fuse {
+        builder.prefetch_next = None;
+    }
+    let fuse = (cfg!(target_arch = "aarch64")
         && crate::jit::knobs::knobs().fuse_projections
-        && outputs.len() > 1;
+        && outputs.len() > 1)
+        || x86_fuse;
     let mut parts: Vec<(
         std::sync::Arc<crate::jit::compile::CompiledGemm>,
         ex::abi::Bf16Call,
     )> = Vec::new();
-    for output in outputs {
+    let labels = builder.f32_labels.take();
+    // x86-64: the bf16 parts first (one long task each, `inject`), the int8 ones after.
+    let mut order: Vec<usize> = (0..outputs.len()).collect();
+    if x86_fuse {
+        order.sort_by_key(|&i| crate::jit::int8::gemm(outputs[i].n, k));
+    }
+    for index in order {
+        let output = &outputs[index];
         output.output.check(builder.batch, output.n)?;
         let shape = GemmShape { k, n: output.n };
         shape.check().map_err(err)?;
@@ -563,7 +723,11 @@ pub(super) fn projections_f32(
             continue;
         }
         let call = builder.keep(call);
-        builder.label("bf16-projection-f32");
+        builder.label(
+            labels
+                .and_then(|l| l.get(index).copied())
+                .unwrap_or("bf16-projection-f32"),
+        );
         builder.grid(
             Native::bf16_tile_selector(&kernel)?,
             binding(&[(call as u64, 0), (0, 1)], &[]),
@@ -577,9 +741,80 @@ pub(super) fn projections_f32(
         )?;
     }
     if fuse {
-        fused_projections(builder, "bf16-projection-f32", &parts, workers, par_m1)?;
+        let label = if x86_fuse {
+            labels
+                .and_then(|l| l.get(outputs.len()).copied())
+                .unwrap_or("bf16-projection-f32-fused")
+        } else {
+            "bf16-projection-f32"
+        };
+        fused_projections(builder, label, &parts, workers, par_m1)?;
     }
     Ok(())
+}
+
+/// One projection to f32 on the bf16 GEMM whatever `--int8` / `--q4` say (weights packed by
+/// [`crate::model::PackedBf16R16Weight::pack_bf16`]): Qwen4's QSA indexer, whose selection the
+/// 4-bit grid moves.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn projection_f32_bf16(
+    builder: &mut Builder,
+    x: Buffer,
+    weights: &[u16],
+    output: F32Buffer,
+    n: usize,
+    k: usize,
+    workers: usize,
+    par_m1: bool,
+    packed: Buffer,
+) -> std::result::Result<(), ExecutionError> {
+    x.check(builder.batch, k)?;
+    output.check(builder.batch, n)?;
+    let shape = GemmShape { k, n };
+    shape.check().map_err(err)?;
+    if weights.len()
+        < n.div_ceil(crate::jit::ir::ROWS_INTERLEAVED)
+            * k.next_multiple_of(2)
+            * crate::jit::ir::ROWS_INTERLEAVED
+    {
+        return Err(ExecutionError(
+            "mounted bf16 weight geometry mismatch".into(),
+        ));
+    }
+    let plan = crate::jit::arch::gemm_plan_bf16(shape, builder.batch);
+    let activations = if plan.opts.matrix {
+        packed_matrix(builder, x, k, plan, Pack::Into(packed), workers, par_m1)?
+    } else {
+        x.ptr.cast()
+    };
+    let kernel = crate::jit::gemm::get_or_compile(
+        shape,
+        plan.tile,
+        plan.opts,
+        false,
+        crate::jit::emit::AFormat::Bf16,
+    )
+    .map_err(err)?
+    .ok_or_else(|| ExecutionError("mounted bf16-to-f32 kernel refused".into()))?;
+    let call = builder.keep(ex::abi::Bf16Call {
+        activations,
+        weights: weights.as_ptr(),
+        output: output.ptr.cast(),
+        rows: 0,
+        row_count: &raw const builder.frame.rows,
+    });
+    builder.label("bf16-projection-f32");
+    builder.grid(
+        Native::bf16_tile_selector(&kernel)?,
+        binding(&[(call as u64, 0), (0, 1)], &[]),
+        TaskGrid {
+            rows_per_task: kernel.tile().mr,
+            tasks_per_tile: kernel.n_tile_count(),
+            last_block_only: false,
+        },
+        workers,
+        if par_m1 { workers } else { 1 },
+    )
 }
 
 impl Scheduler {
@@ -622,6 +857,11 @@ impl Scheduler {
                 "mounted layer exceeds scheduler geometry".into(),
             ));
         }
+        // Qwen4: the PLE and the mixer of the streams first (the block's input into `x_norm`).
+        if s.qwen4.is_some() {
+            builder.begin_layer(layer);
+            self.qwen4_before_mixer(builder, w, layer, workers)?;
+        }
         let hk = self
             .heads
             .iter()
@@ -662,16 +902,18 @@ impl Scheduler {
             keys_r16: mount.keys_r16,
             values_r16: mount.values_r16,
         });
-        norm(
-            builder,
-            &self.norm_hidden,
-            x,
-            w.input_norm,
-            xn,
-            hidden,
-            s.eps,
-            elem_team(workers),
-        )?;
+        if s.qwen4.is_none() {
+            norm(
+                builder,
+                &self.norm_hidden,
+                x,
+                w.input_norm,
+                xn,
+                hidden,
+                s.eps,
+                elem_team(workers),
+            )?;
+        }
         let par_m1 = crate::jit::options::decode().pool_m1;
         // LFM3: the gate per head (`self_attn.gate_proj`, `heads` logits a row, bf16) into the
         // MLP's `gate` buffer, free until the MLP; a sliding layer's window.
@@ -847,40 +1089,157 @@ impl Scheduler {
             values_r16: mount.values_r16,
             segments: std::ptr::null(),
         });
-        let mut args = binding(
-            &[(call as u64, 0), (0, 1), (b.scores.as_mut_ptr() as u64, 0)],
-            &[],
-        );
+        let scores = b.scores.as_mut_ptr();
+        // Qwen4: the QSA indexer, which points the attention at the cache or at the rows it
+        // selects. A block of several rows: the block kernel when its last row sees every
+        // position (`dense` rows), else each row on its selection (`qsa_rows`, the rows of
+        // `sparse`).
+        let mut qsa_rows: Option<(ex::abi::QsaRowsAttention, *mut u16, usize)> = None;
+        if s.qwen4.is_some() {
+            let ix = w
+                .qwen4
+                .as_ref()
+                .and_then(|q| q.indexer.as_ref())
+                .ok_or_else(|| {
+                    ExecutionError(format!("qwen4_moe: layer {layer} has no QSA indexer"))
+                })?;
+            let (q4, qb) = (
+                s.qwen4
+                    .ok_or_else(|| ExecutionError("not a qwen4_moe model".into()))?,
+                self.qwen4
+                    .as_mut()
+                    .ok_or_else(|| ExecutionError("Qwen4 buffers not reserved".into()))?,
+            );
+            if builder.batch > 1 {
+                let (dense, sparse) = Scheduler::qwen4_qsa_rows(
+                    qb,
+                    q4,
+                    (hidden, s.eps),
+                    (xn, packed),
+                    builder,
+                    ix,
+                    &mount,
+                    w.rotary_ndims,
+                    nkv,
+                    hd,
+                    workers,
+                )?;
+                // SAFETY: `call` is the program's own cell, not yet read by any node.
+                unsafe { (*call).rows = dense };
+                let selected = q4.qsa.selected_max();
+                qsa_rows = Some((
+                    ex::abi::QsaRowsAttention {
+                        q: q.ptr,
+                        keys: mount.keys,
+                        values: mount.values,
+                        kv_stride: mount.stride,
+                        output: attn.ptr,
+                        rows: sparse,
+                        position: &raw const builder.frame.position,
+                        index: qb.qsa_index.as_ptr(),
+                        count: qb.qsa_count.as_ptr(),
+                        scale: sl.scale(),
+                        sink: 0.0,
+                    },
+                    qb.qsa_gather.as_mut_ptr(),
+                    selected,
+                ));
+            } else {
+                Scheduler::qwen4_qsa(
+                    qb,
+                    q4,
+                    (hidden, s.eps),
+                    (xn, packed),
+                    builder,
+                    ix,
+                    &mount,
+                    call,
+                    w.rotary_ndims,
+                    nkv,
+                    hd,
+                    workers,
+                )?;
+            }
+        }
+        let mut args = binding(&[(call as u64, 0), (0, 1), (scores as u64, 0)], &[]);
         args.participant_strides[2] = (self.scores_stride * 4) as u64;
         builder.label("attention");
+        let attn_kernel = Native::attention_tile_selector(
+            &hk.sdpa,
+            prefill,
+            ex::abi::AttentionSpec {
+                heads: nh,
+                gqa: sl.gqa(),
+                head_dim: hd,
+                q_row: qrs,
+                q_head: hd,
+                out_row: qd,
+                grouped: super::pass::sdpa_item_order_grouped(),
+                kv_task,
+                window,
+                whole_block: false,
+                ahead: 0,
+                segments: false,
+            },
+        )?;
+        let attn_tasks = if kv_task { nkv } else { nh };
+        // `Knobs::qwen4_prefetch_mixer`: the MLP mixer's weights prefetched by extra tasks of the
+        // attention (decode).
+        let (attn_kernel, extra) = match mixer_prefetch(builder.batch, w) {
+            Some((extra, ranges)) if chunk == 1 => (
+                Native::with_prefetch(attn_kernel, attn_tasks, &ranges)?,
+                extra,
+            ),
+            _ => (attn_kernel, 0),
+        };
         builder.grid(
-            Native::attention_tile_selector(
-                &hk.sdpa,
-                prefill,
-                ex::abi::AttentionSpec {
-                    heads: nh,
-                    gqa: sl.gqa(),
-                    head_dim: hd,
-                    q_row: qrs,
-                    q_head: hd,
-                    out_row: qd,
-                    grouped: super::pass::sdpa_item_order_grouped(),
-                    kv_task,
-                    window,
-                    whole_block: false,
-                    ahead: 0,
-                    segments: false,
-                },
-            )?,
+            attn_kernel,
             args,
             TaskGrid {
                 rows_per_task: chunk,
-                tasks_per_tile: if kv_task { nkv } else { nh },
+                tasks_per_tile: attn_tasks + extra,
                 last_block_only: false,
             },
             workers,
             if par_m1 { workers } else { 1 },
         )?;
+        if let Some((rcall, scratch, selected)) = qsa_rows {
+            let rcall = builder.keep(rcall) as u64;
+            let mut args = binding(
+                &[(rcall, 0), (0, 1), (scores as u64, 0), (scratch as u64, 0)],
+                &[],
+            );
+            args.participant_strides[2] = (self.scores_stride * 4) as u64;
+            args.participant_strides[3] = (2 * selected * hd * 2) as u64;
+            if self.scores_stride < selected.next_multiple_of(16) {
+                return Err(ExecutionError(
+                    "qwen4_moe: attention score slots shorter than a selection".into(),
+                ));
+            }
+            builder.label("qsa-attention-rows");
+            builder.grid(
+                Native::qwen4_qsa_rows_attention(
+                    &hk.sdpa,
+                    ex::abi::QsaRowsAttentionSpec {
+                        heads: nh,
+                        kv_heads: nkv,
+                        head_dim: hd,
+                        q_row: qrs,
+                        q_head: hd,
+                        out_row: qd,
+                        selected,
+                    },
+                )?,
+                args,
+                TaskGrid {
+                    rows_per_task: 1,
+                    tasks_per_tile: nkv,
+                    last_block_only: false,
+                },
+                workers,
+                if par_m1 { workers } else { 1 },
+            )?;
+        }
         // LFM3: each head's output times `bf16(σ(g_h))`, one task per head over the block's rows.
         if head_gate.is_some() {
             attn.check(builder.batch, qd)?;
@@ -941,18 +1300,22 @@ impl Scheduler {
             par_m1,
             Pack::Into(packed),
         )?;
-        mixer_residual(
-            builder,
-            &self.norm_hidden,
-            &self.residual,
-            x,
-            out,
-            xn,
-            w,
-            hidden,
-            s.eps,
-            elem_team(workers),
-        )?;
+        if s.qwen4.is_some() {
+            self.qwen4_inject(builder, out.ptr, true, workers)?;
+        } else {
+            mixer_residual(
+                builder,
+                &self.norm_hidden,
+                &self.residual,
+                x,
+                out,
+                xn,
+                w,
+                hidden,
+                s.eps,
+                elem_team(workers),
+            )?;
+        }
         self.lower_qwen_mlp(builder, w, workers)?;
         builder.layer_end(layer);
         Ok(())
@@ -1052,7 +1415,12 @@ impl Scheduler {
         // The engine ISA floor includes FMA on both AVX2 and AVX-512.
         let conv_kernel = Native::delta_convolution(shape, self.conv.as_deref(), true)?;
         let recurrence_kernel = Native::delta_recurrence(shape, self.recurrence.as_deref())?;
-        let norm_kernel = Native::delta_normed_gate(hvd, self.gated_norm.as_deref(), true)?;
+        // Qwen4: the gate `σ(z)` (`output_gate_type` `sigmoid`).
+        let norm_kernel = if s.qwen4.is_some_and(|q| q.dn_sigmoid) {
+            Native::delta_normed_gate_sigmoid(hvd)?
+        } else {
+            Native::delta_normed_gate(hvd, self.gated_norm.as_deref(), true)?
+        };
         let tables = builder.keep(ex::math_data::TABLES);
         let par_m1 = crate::jit::options::decode().pool_m1;
         let b = &mut self.buffers;
@@ -1078,16 +1446,21 @@ impl Scheduler {
         }
 
         builder.begin_layer(layer);
-        norm(
-            builder,
-            &self.norm_hidden,
-            x,
-            w.input_norm,
-            xn,
-            hidden,
-            s.eps,
-            elem_team(workers),
-        )?;
+        if s.qwen4.is_some() {
+            self.qwen4_before_mixer(builder, w, layer, workers)?;
+        } else {
+            norm(
+                builder,
+                &self.norm_hidden,
+                x,
+                w.input_norm,
+                xn,
+                hidden,
+                s.eps,
+                elem_team(workers),
+            )?;
+        }
+        let b = &mut self.buffers;
         if cfg!(target_arch = "aarch64")
             && crate::jit::knobs::knobs().fuse_projections
             && builder.batch == 1
@@ -1261,12 +1634,20 @@ impl Scheduler {
             workers
         };
         builder.label("delta-causal-recurrence");
+        let rec_tasks = nv * crate::jit::recurrence::vd_split(hvd);
+        let (recurrence_kernel, extra) = match mixer_prefetch(builder.batch, w) {
+            Some((extra, ranges)) => (
+                Native::with_prefetch(recurrence_kernel, rec_tasks, &ranges)?,
+                extra,
+            ),
+            None => (recurrence_kernel, 0),
+        };
         builder.grid(
             recurrence_kernel,
             binding(&[(recurrence_call as u64, 0), (0, 1)], &[]),
             TaskGrid {
                 rows_per_task: builder.batch,
-                tasks_per_tile: nv * crate::jit::recurrence::vd_split(hvd),
+                tasks_per_tile: rec_tasks + extra,
                 last_block_only: false,
             },
             recurrence_workers,
@@ -1312,7 +1693,11 @@ impl Scheduler {
         )?;
 
         // Qwen's standard residual and dense MLP are shared with attention.
-        binary(builder, &self.residual, x, out, hidden, elem_team(workers))?;
+        if s.qwen4.is_some() {
+            self.qwen4_inject(builder, out.ptr, true, workers)?;
+        } else {
+            binary(builder, &self.residual, x, out, hidden, elem_team(workers))?;
+        }
         self.lower_qwen_mlp(builder, w, workers)?;
         builder.layer_end(layer);
         Ok(())
@@ -1738,16 +2123,41 @@ impl Scheduler {
         let out = Buffer::of(&mut b.proj_out);
         let gate = Buffer::of(&mut b.gate);
         let up = Buffer::of(&mut b.up);
-        norm(
-            builder,
-            &self.norm_hidden,
-            x,
-            w.post_attn_norm,
-            xn,
-            hidden,
-            s.eps,
-            team,
-        )?;
+        // Qwen4: the mixer of the streams before the MLP; the expert block adds into `x`, cleared
+        // by the mixer's injection, and its sum is injected into the streams at the end.
+        let qwen4_mlp = match (s.qwen4.is_some(), w.qwen4.as_ref()) {
+            (true, Some(q)) => Some(q.mlp),
+            (true, None) => {
+                return Err(ExecutionError(
+                    "qwen4_moe: a layer without its mixers of the streams".into(),
+                ))
+            }
+            _ => None,
+        };
+        if qwen4_mlp.is_some() && (w.qwen_moe.is_none() || !dense) {
+            return Err(ExecutionError(
+                "qwen4_moe: an MLP without experts and shared expert is not served".into(),
+            ));
+        }
+        match &qwen4_mlp {
+            Some(hw) => self.qwen4_hyper(builder, hw, true, workers)?,
+            None => norm(
+                builder,
+                &self.norm_hidden,
+                x,
+                w.post_attn_norm,
+                xn,
+                hidden,
+                s.eps,
+                team,
+            )?,
+        }
+        let slot_active: *const usize = self
+            .qwen4
+            .as_mut()
+            .filter(|q| q.slot_lowering)
+            .map_or(std::ptr::null(), |q| q.slot_active.as_mut_ptr());
+        let b = &mut self.buffers;
         if let Some(activation) = &activation {
             if w.activation.ungated() {
                 // Apertus (xIELU) and Nemotron (squared ReLU): `down(act(up(xn)))`. The activation
@@ -1812,7 +2222,47 @@ impl Scheduler {
                     par_m1,
                     Pack::Into(packed),
                 )?;
-                binary(builder, activation, gate, up, inter, (workers, 1))?;
+                // `Knobs::act_chunks` (x86-64, the decode): the SwiGLU of the row in chunks, one
+                // task each (an operation per value: the same bits when the chunk
+                // is a multiple of 16 values).
+                let chunks = crate::jit::knobs::knobs().act_chunks;
+                if cfg!(target_arch = "x86_64")
+                    && builder.batch == 1
+                    && chunks > 1
+                    && w.activation == Activation::SwiGlu
+                    && inter.is_multiple_of(16 * chunks)
+                {
+                    let kernel = elem_kernel(ElemSpec {
+                        op: ElemOp::SwiGlu,
+                        dim: inter / chunks,
+                    })
+                    .map_err(err)?
+                    .ok_or_else(|| ExecutionError("SwiGLU chunk not schedulable".into()))?;
+                    gate.check(1, inter)?;
+                    up.check(1, inter)?;
+                    let c = inter / chunks * 2;
+                    builder.label("elementwise-binary");
+                    builder.grid(
+                        Native::elementary(&kernel)?,
+                        binding(
+                            &[
+                                (gate.ptr as u64, c),
+                                (up.ptr as u64, c),
+                                (gate.ptr as u64, c),
+                            ],
+                            &[],
+                        ),
+                        TaskGrid {
+                            rows_per_task: 1,
+                            tasks_per_tile: chunks,
+                            last_block_only: false,
+                        },
+                        workers,
+                        workers,
+                    )?;
+                } else {
+                    binary(builder, activation, gate, up, inter, (workers, 1))?;
+                }
             }
             projections(
                 builder,
@@ -1903,13 +2353,22 @@ impl Scheduler {
             ));
         }
         // The router: sixteen experts per GEMM block, block `j` written as `[rows][16]` at `j ·
-        // rows · 16`.
-        for (group, blocks) in m.router.chunks(4).enumerate() {
+        // rows · 16` (`Knobs::x86_fuse_bf16`, the decode: every block in one node).
+        let group_of = if cfg!(target_arch = "x86_64")
+            && crate::jit::knobs::knobs().x86_fuse_bf16
+            && rows == 1
+            && m.router.len() <= 16
+        {
+            m.router.len().max(1)
+        } else {
+            4
+        };
+        for (group, blocks) in m.router.chunks(group_of).enumerate() {
             let outputs: Vec<Projection<'_>> = blocks
                 .iter()
                 .enumerate()
                 .map(|(i, &weights)| {
-                    let at = (group * 4 + i) * rows * 16;
+                    let at = (group * group_of + i) * rows * 16;
                     Projection {
                         weights,
                         output: Buffer {
@@ -1952,7 +2411,265 @@ impl Scheduler {
         let gu_kernel = compile(gu_shape)?;
         let dn_kernel = compile(dn_shape)?;
 
-        let pos: *const u32 = if rows > 1 {
+        let by_slot = rows > 1
+            && rows <= super::qwen4::SLOT_ROWS
+            && !slot_active.is_null()
+            && crate::jit::knobs::knobs().moe_slot_rows;
+        let pos: *const u32 = if by_slot {
+            // A block of a few rows (the MTP's verification): each row's experts as the decode runs
+            // them, its route over its own scores (gathered into `[row][experts]`),
+            // `top_k` gate-up and down calls per row whose row count is the row's flag
+            // (0 past the launch's rows: no tile); the slots of row `r` at `r · top_k`.
+            if !e_n.is_multiple_of(16) {
+                return Err(ExecutionError(
+                    "experts by slot: a multiple of 16 experts".into(),
+                ));
+            }
+            // The kernels of one row, as the decode's.
+            let one = |shape: GemmShape| -> std::result::Result<_, ExecutionError> {
+                let plan = crate::jit::arch::gemm_plan(shape, 1);
+                crate::jit::gemm::get_or_compile(
+                    shape,
+                    plan.tile,
+                    plan.opts,
+                    true,
+                    crate::jit::emit::AFormat::Bf16,
+                )
+                .map_err(err)?
+                .ok_or_else(|| ExecutionError("mounted expert kernel refused".into()))
+            };
+            let (gu_kernel, dn_kernel) = (one(gu_shape)?, one(dn_shape)?);
+            let gathered_scores = builder.keep_slice(&vec![0u64; rows * e_n / 4]) as *mut u16;
+            builder.label("moe-scores-rows");
+            builder.grid(
+                Native::qwen4_rows(ex::abi::Qwen4Rows::Scores {
+                    layout: rows,
+                    experts: e_n,
+                })?,
+                binding(
+                    &[(scores.ptr as u64, 0), (gathered_scores as u64, 0), (0, 1)],
+                    &[],
+                ),
+                TaskGrid {
+                    rows_per_task: 1,
+                    tasks_per_tile: 1,
+                    last_block_only: false,
+                },
+                team_all.0,
+                team_all.1,
+            )?;
+            let gu_table = builder.keep_slice(
+                &m.gate_up
+                    .iter()
+                    .map(|w| w.as_ptr() as u64)
+                    .collect::<Vec<_>>(),
+            );
+            let dn_table =
+                builder.keep_slice(&m.down.iter().map(|w| w.as_ptr() as u64).collect::<Vec<_>>());
+            let gu_quantized = crate::jit::int8::gemm(gu_shape.n, hidden);
+            let dn_quantized = crate::jit::int8::gemm(dn_shape.n, mi);
+            if !gu_quantized
+                || !dn_quantized
+                || crate::jit::int8::a_bytes(rows * top_k, mi) > packed.len * 2
+            {
+                return Err(ExecutionError(
+                    "experts by slot: int8 / 4-bit experts and room for their activations".into(),
+                ));
+            }
+            let a_row = crate::jit::int8::a_row_bytes(hidden);
+            let dn_row_bytes = crate::jit::int8::a_row_bytes(mi);
+            let weights_field = std::mem::offset_of!(ex::abi::Bf16Call, weights);
+            let mut gu_calls = Vec::with_capacity(rows * top_k);
+            let mut dn_calls = Vec::with_capacity(rows * top_k);
+            // `Knobs::moe_slots_fuse`: a row's `top_k` gate-up (down) calls in one node, as the
+            // decode's.
+            let slots_fuse = cfg!(target_arch = "x86_64")
+                && crate::jit::knobs::knobs().moe_slots_fuse
+                && top_k <= 8;
+            let mut multis: Vec<(*mut ex::abi::Bf16MultiCall, *mut ex::abi::Bf16MultiCall)> =
+                Vec::new();
+            for r in 0..rows {
+                let active = unsafe { slot_active.add(r) };
+                for k in 0..top_k {
+                    let slot = r * top_k + k;
+                    gu_calls.push(builder.keep(ex::abi::Bf16Call {
+                        activations: unsafe { packed.ptr.cast::<u8>().add(r * a_row) },
+                        weights: m.gate_up[0].as_ptr(),
+                        output: unsafe { gate_up_rows.ptr.add(slot * 2 * mi) }.cast(),
+                        rows: 0,
+                        row_count: active,
+                    }));
+                    dn_calls.push(builder.keep(ex::abi::Bf16Call {
+                        activations: unsafe { packed.ptr.cast::<u8>().add(slot * dn_row_bytes) },
+                        weights: m.down[0].as_ptr(),
+                        output: unsafe { down_rows.ptr.add(slot * hidden) }.cast(),
+                        rows: 0,
+                        row_count: active,
+                    }));
+                }
+                let mut route_call = ex::abi::RouteCall {
+                    scores: unsafe { gathered_scores.add(r * e_n) },
+                    per_expert_scale: per_expert,
+                    weights_out: unsafe { mixture.add(r * top_k) },
+                    gate_up_table: gu_table,
+                    down_table: dn_table,
+                    gate_up_slots: [std::ptr::null_mut(); ex::abi::MAX_TOP_K],
+                    down_slots: [std::ptr::null_mut(); ex::abi::MAX_TOP_K],
+                };
+                for k in 0..top_k {
+                    route_call.gate_up_slots[k] =
+                        unsafe { (gu_calls[r * top_k + k] as *mut u8).add(weights_field) }.cast();
+                    route_call.down_slots[k] =
+                        unsafe { (dn_calls[r * top_k + k] as *mut u8).add(weights_field) }.cast();
+                }
+                if slots_fuse {
+                    let mut gm = ex::abi::Bf16MultiCall {
+                        calls: [unsafe { *gu_calls[r * top_k] }; 16],
+                        count: top_k,
+                        prefetch: std::ptr::null(),
+                        prefetch_bytes: 0,
+                    };
+                    let mut dm = ex::abi::Bf16MultiCall {
+                        calls: [unsafe { *dn_calls[r * top_k] }; 16],
+                        count: top_k,
+                        prefetch: std::ptr::null(),
+                        prefetch_bytes: 0,
+                    };
+                    for k in 0..top_k {
+                        gm.calls[k] = unsafe { *gu_calls[r * top_k + k] };
+                        dm.calls[k] = unsafe { *dn_calls[r * top_k + k] };
+                    }
+                    let (gm, dm) = (builder.keep(gm), builder.keep(dm));
+                    for k in 0..top_k {
+                        route_call.gate_up_slots[k] = unsafe {
+                            (std::ptr::addr_of_mut!((*gm).calls[k]) as *mut u8).add(weights_field)
+                        }
+                        .cast();
+                        route_call.down_slots[k] = unsafe {
+                            (std::ptr::addr_of_mut!((*dm).calls[k]) as *mut u8).add(weights_field)
+                        }
+                        .cast();
+                    }
+                    multis.push((gm, dm));
+                }
+                let route_call = builder.keep(route_call);
+                builder.label("moe-route");
+                builder.once(
+                    Native::moe_route_rule(e_n, top_k, rule)?,
+                    binding(&[(route_call as u64, 0)], &[]),
+                )?;
+            }
+            // The expert input of every row, quantized once (row `r` at `r · a_row`).
+            quantized_input(builder, xn, hidden, Pack::Into(packed), workers, par_m1)?;
+            if slots_fuse {
+                let parts: Vec<&crate::jit::compile::CompiledGemm> =
+                    (0..top_k).map(|_| gu_kernel.as_ref()).collect();
+                for &(gm, _) in &multis {
+                    builder.label("moe-gate-up");
+                    builder.grid(
+                        Native::bf16_multi_tile_selector(&parts)?,
+                        binding(&[(gm as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: rows,
+                            tasks_per_tile: top_k * gu_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
+            } else {
+                for &call in &gu_calls {
+                    builder.label("moe-gate-up");
+                    builder.grid(
+                        Native::bf16_tile_selector(&gu_kernel)?,
+                        binding(&[(call as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: rows,
+                            tasks_per_tile: gu_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
+            }
+            builder.label("moe-activation");
+            builder.grid(
+                Native::elementary(&act_moe)?,
+                binding(
+                    &[
+                        (gate_up_rows.ptr as u64, 2 * mi * 2),
+                        (unsafe { gate_up_rows.ptr.add(mi) } as u64, 2 * mi * 2),
+                        (act_rows.ptr as u64, mi * 2),
+                    ],
+                    &[],
+                ),
+                TaskGrid {
+                    rows_per_task: 1,
+                    tasks_per_tile: top_k,
+                    last_block_only: false,
+                },
+                team_all.0,
+                team_all.1,
+            )?;
+            let count = builder.keep(rows * top_k);
+            let call = builder.keep(ex::abi::PackCall {
+                source: act_rows.ptr,
+                dest: packed.ptr,
+                rows: count,
+            });
+            builder.label("moe-quantize");
+            builder.grid(
+                Native::int8_quantize(mi)?,
+                binding(&[(call as u64, 0), (0, 1)], &[]),
+                TaskGrid {
+                    rows_per_task: rows,
+                    tasks_per_tile: rows * top_k,
+                    last_block_only: false,
+                },
+                team_all.0,
+                team_all.1,
+            )?;
+            if slots_fuse {
+                let parts: Vec<&crate::jit::compile::CompiledGemm> =
+                    (0..top_k).map(|_| dn_kernel.as_ref()).collect();
+                for &(_, dm) in &multis {
+                    builder.label("moe-down");
+                    builder.grid(
+                        Native::bf16_multi_tile_selector(&parts)?,
+                        binding(&[(dm as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: rows,
+                            tasks_per_tile: top_k * dn_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
+            } else {
+                for &call in &dn_calls {
+                    builder.label("moe-down");
+                    builder.grid(
+                        Native::bf16_tile_selector(&dn_kernel)?,
+                        binding(&[(call as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: rows,
+                            tasks_per_tile: dn_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
+            }
+            let words: Vec<u64> = (0..(rows * top_k) as u64)
+                .step_by(2)
+                .map(|i| i | ((i + 1) << 32))
+                .collect();
+            builder.keep_slice(&words).cast::<u32>()
+        } else if rows > 1 {
             // A block of rows (the prefill): the rows grouped by expert, one GEMM per expert over
             // its rows.
             if !crate::jit::int8::gemm(gu_shape.n, gu_shape.k)
@@ -2030,11 +2747,7 @@ impl Scheduler {
                 down_tiles: (dn_kernel.tile().mr, dn_kernel.n_tile_count()),
                 rule,
             };
-            builder.label("moe-route-rows");
-            builder.once(
-                Native::moe_route_rows(spec)?,
-                binding(&[(route_call as u64, 0)], &[]),
-            )?;
+            route_rows_nodes(builder, spec, route_call as u64, team_all)?;
             let grid_index = |builder: &Builder| {
                 builder
                     .last_grid()
@@ -2172,6 +2885,44 @@ impl Scheduler {
                 route_call.down_slots[k] =
                     unsafe { (dn_calls[k] as *mut u8).add(weights_field) }.cast();
             }
+            // `Knobs::moe_slots_fuse` (x86-64): the slots' projections in one node each (gate-up,
+            // down), their calls in one `Bf16MultiCall` whose weight fields the router
+            // writes.
+            let slots_fuse = cfg!(target_arch = "x86_64")
+                && crate::jit::knobs::knobs().moe_slots_fuse
+                && top_k <= 8;
+            let (gu_multi, dn_multi) = if slots_fuse {
+                let mut gm = ex::abi::Bf16MultiCall {
+                    calls: [unsafe { *gu_calls[0] }; 16],
+                    count: top_k,
+                    prefetch: std::ptr::null(),
+                    prefetch_bytes: 0,
+                };
+                let mut dm = ex::abi::Bf16MultiCall {
+                    calls: [unsafe { *dn_calls[0] }; 16],
+                    count: top_k,
+                    prefetch: std::ptr::null(),
+                    prefetch_bytes: 0,
+                };
+                for k in 0..top_k {
+                    gm.calls[k] = unsafe { *gu_calls[k] };
+                    dm.calls[k] = unsafe { *dn_calls[k] };
+                }
+                let (gm, dm) = (builder.keep(gm), builder.keep(dm));
+                for k in 0..top_k {
+                    route_call.gate_up_slots[k] = unsafe {
+                        (std::ptr::addr_of_mut!((*gm).calls[k]) as *mut u8).add(weights_field)
+                    }
+                    .cast();
+                    route_call.down_slots[k] = unsafe {
+                        (std::ptr::addr_of_mut!((*dm).calls[k]) as *mut u8).add(weights_field)
+                    }
+                    .cast();
+                }
+                (Some(gm), Some(dm))
+            } else {
+                (None, None)
+            };
             let route_call = builder.keep(route_call);
             builder.label("moe-route");
             builder.once(
@@ -2188,19 +2939,39 @@ impl Scheduler {
             for &call in &gu_calls {
                 unsafe { (*call).activations = gu_in };
             }
-            for &call in &gu_calls {
+            if let Some(gm) = gu_multi {
+                for k in 0..top_k {
+                    unsafe { (*gm).calls[k].activations = gu_in };
+                }
+                let parts: Vec<&crate::jit::compile::CompiledGemm> =
+                    (0..top_k).map(|_| gu_kernel.as_ref()).collect();
                 builder.label("moe-gate-up");
                 builder.grid(
-                    Native::bf16_tile_selector(&gu_kernel)?,
-                    binding(&[(call as u64, 0), (0, 1)], &[]),
+                    Native::bf16_multi_tile_selector(&parts)?,
+                    binding(&[(gm as u64, 0), (0, 1)], &[]),
                     TaskGrid {
                         rows_per_task: gu_kernel.tile().mr,
-                        tasks_per_tile: gu_kernel.n_tile_count(),
+                        tasks_per_tile: top_k * gu_kernel.n_tile_count(),
                         last_block_only: false,
                     },
                     team_all.0,
                     team_all.1,
                 )?;
+            } else {
+                for &call in &gu_calls {
+                    builder.label("moe-gate-up");
+                    builder.grid(
+                        Native::bf16_tile_selector(&gu_kernel)?,
+                        binding(&[(call as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: gu_kernel.tile().mr,
+                            tasks_per_tile: gu_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
             }
             // The activation of every chosen expert: `silu(gate) · up`, one task per slot.
             builder.label("moe-activation");
@@ -2242,19 +3013,36 @@ impl Scheduler {
                     team_all.1,
                 )?;
             }
-            for &call in &dn_calls {
+            if let Some(dm) = dn_multi {
+                let parts: Vec<&crate::jit::compile::CompiledGemm> =
+                    (0..top_k).map(|_| dn_kernel.as_ref()).collect();
                 builder.label("moe-down");
                 builder.grid(
-                    Native::bf16_tile_selector(&dn_kernel)?,
-                    binding(&[(call as u64, 0), (0, 1)], &[]),
+                    Native::bf16_multi_tile_selector(&parts)?,
+                    binding(&[(dm as u64, 0), (0, 1)], &[]),
                     TaskGrid {
                         rows_per_task: dn_kernel.tile().mr,
-                        tasks_per_tile: dn_kernel.n_tile_count(),
+                        tasks_per_tile: top_k * dn_kernel.n_tile_count(),
                         last_block_only: false,
                     },
                     team_all.0,
                     team_all.1,
                 )?;
+            } else {
+                for &call in &dn_calls {
+                    builder.label("moe-down");
+                    builder.grid(
+                        Native::bf16_tile_selector(&dn_kernel)?,
+                        binding(&[(call as u64, 0), (0, 1)], &[]),
+                        TaskGrid {
+                            rows_per_task: dn_kernel.tile().mr,
+                            tasks_per_tile: dn_kernel.n_tile_count(),
+                            last_block_only: false,
+                        },
+                        team_all.0,
+                        team_all.1,
+                    )?;
+                }
             }
             // The slots in order: the route wrote them in increasing expert order.
             let words: Vec<u64> = (0..top_k as u64)
@@ -2275,13 +3063,36 @@ impl Scheduler {
             x: x.ptr,
         });
         builder.label("moe-qwen-out");
-        builder.rows(
-            Native::moe_qwen_out(hidden, top_k)?,
-            binding(&[(call as u64, 0), (0, 1)], &[]),
-            team_all.0,
-            team_all.1,
-        )?;
+        // `Knobs::moe_out_chunks` (x86-64): the decode's one row in chunks, one task each.
+        let chunks = crate::jit::knobs::knobs().moe_out_chunks;
+        if builder.batch == 1
+            && chunks > 1
+            && cfg!(target_arch = "x86_64")
+            && hidden.is_multiple_of(8 * chunks)
+        {
+            builder.grid(
+                Native::moe_qwen_out_chunks(hidden, top_k, chunks)?,
+                binding(&[(call as u64, 0), (0, 1)], &[]),
+                TaskGrid {
+                    rows_per_task: 1,
+                    tasks_per_tile: chunks,
+                    last_block_only: false,
+                },
+                team_all.0,
+                team_all.1,
+            )?;
+        } else {
+            builder.rows(
+                Native::moe_qwen_out(hidden, top_k)?,
+                binding(&[(call as u64, 0), (0, 1)], &[]),
+                team_all.0,
+                team_all.1,
+            )?;
+        }
         builder.int8_ready = false;
+        if qwen4_mlp.is_some() {
+            self.qwen4_inject(builder, x.ptr, false, workers)?;
+        }
         Ok(())
     }
 }
@@ -2314,6 +3125,10 @@ impl Scheduler {
         args.argument_bases[0] = (&raw const builder.frame.token_cursor).cast();
         builder.label("token-embedding");
         builder.rows(Native::embedding()?, args, 1, 1)?;
+        if s.qwen4.is_some() {
+            self.qwen4_input(builder, global_pool().num_workers())?;
+            self.qwen4_ngram(builder, global_pool().num_workers())?;
+        }
         Ok(())
     }
 }
@@ -2330,7 +3145,10 @@ impl Scheduler {
         true_vocab: usize,
         argmax: *mut u32,
         workers: usize,
+        hc_mixer: Option<&HyperWeights<'_>>,
     ) -> std::result::Result<(), ExecutionError> {
+        // Qwen4: a pending injection runs on every block, before the `final_only` part.
+        self.qwen4_flush(builder, workers)?;
         let hidden = self.shape.hidden;
         let vocab = logits.len();
         if norm_weight.len() < hidden || true_vocab == 0 || true_vocab > vocab {
@@ -2339,20 +3157,40 @@ impl Scheduler {
             ));
         }
         builder.final_only(true);
-        let rows = &raw const builder.frame.rows;
-        let last = offset(builder, rows, hidden * 2, 1)?;
+        if let Some(hw) = hc_mixer {
+            // Qwen4: the model's last mixer of the streams in place of the final norm; on a block
+            // of several rows, the last row's `xn` then into row 0, which the head
+            // reads.
+            self.qwen4_hyper(builder, hw, false, workers)?;
+            if builder.batch > 1 {
+                let rows = &raw const builder.frame.rows;
+                let last = offset(builder, rows, hidden * 2, 1)?;
+                let xn = self.buffers.x_norm.as_mut_ptr() as u64;
+                let mut args = binding(&[(xn, 0), (xn, 0)], &[]);
+                args.argument_bases[1] = last;
+                builder.label("qwen4-last-row");
+                builder.once(
+                    Native::qwen4_rows(ex::abi::Qwen4Rows::Copy { bytes: hidden * 2 })?,
+                    args,
+                )?;
+            }
+        } else {
+            let rows = &raw const builder.frame.rows;
+            let last = offset(builder, rows, hidden * 2, 1)?;
+            let b = &mut self.buffers;
+            let mut args = binding(
+                &[
+                    (b.x.as_ptr() as u64, 0),
+                    (norm_weight.as_ptr() as u64, 0),
+                    (b.x_norm.as_mut_ptr() as u64, 0),
+                ],
+                &[self.shape.eps],
+            );
+            args.argument_bases[0] = last;
+            builder.label("final-norm");
+            builder.once(Native::elementary(&self.norm_hidden)?, args)?;
+        }
         let b = &mut self.buffers;
-        let mut args = binding(
-            &[
-                (b.x.as_ptr() as u64, 0),
-                (norm_weight.as_ptr() as u64, 0),
-                (b.x_norm.as_mut_ptr() as u64, 0),
-            ],
-            &[self.shape.eps],
-        );
-        args.argument_bases[0] = last;
-        builder.label("final-norm");
-        builder.once(Native::elementary(&self.norm_hidden)?, args)?;
         {
             let shape = GemmShape {
                 k: hidden,
@@ -2496,6 +3334,121 @@ impl Scheduler {
 }
 
 impl Scheduler {
+    /// Qwen4's verification of MTP drafts: the model's last mixer of the streams, the head and the
+    /// greedy token on **every** row of the block (`logits` `[rows][padded]`, `argmax`
+    /// `[rows]`), on the last block only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_output_rows(
+        &mut self,
+        builder: &mut Builder,
+        head: &[u16],
+        logits: *mut u16,
+        padded: usize,
+        true_vocab: usize,
+        argmax: *mut u32,
+        workers: usize,
+        hc_mixer: &HyperWeights<'_>,
+    ) -> std::result::Result<(), ExecutionError> {
+        self.qwen4_flush(builder, workers)?;
+        let hidden = self.shape.hidden;
+        let rows = builder.batch;
+        if true_vocab == 0 || true_vocab > padded || self.buffers.x_norm.len() < rows * hidden {
+            return Err(ExecutionError(
+                "invalid head geometry of the verification".into(),
+            ));
+        }
+        builder.final_only(true);
+        self.qwen4_hyper(builder, hc_mixer, false, workers)?;
+        let shape = GemmShape {
+            k: hidden,
+            n: padded,
+        };
+        shape.check().map_err(err)?;
+        if head.len() < crate::jit::int8::weight_len(shape.n, shape.k) {
+            return Err(ExecutionError("mounted R16 language head mismatch".into()));
+        }
+        let plan = crate::jit::arch::gemm_plan(shape, rows);
+        if plan.opts.matrix {
+            return Err(ExecutionError(
+                "the verification's head has no matrix-engine plan".into(),
+            ));
+        }
+        let kernel = crate::jit::gemm::get_or_compile(
+            shape,
+            plan.tile,
+            plan.opts,
+            true,
+            crate::jit::emit::AFormat::Bf16,
+        )
+        .map_err(err)?
+        .ok_or_else(|| ExecutionError("mounted language kernel refused".into()))?;
+        let b = &mut self.buffers;
+        let activations: *const u8 = if crate::jit::int8::gemm(padded, hidden) {
+            let packed = Buffer::of(&mut b.packed);
+            if crate::jit::int8::a_bytes(rows, hidden) > packed.len * 2 {
+                return Err(ExecutionError(
+                    "mounted int8 activation buffer is too short".into(),
+                ));
+            }
+            let quantize = builder.keep(ex::abi::PackCall {
+                source: b.x_norm.as_ptr(),
+                dest: packed.ptr,
+                rows: &raw const builder.frame.rows,
+            });
+            builder.label("quantize-head-activations-rows");
+            builder.grid(
+                Native::int8_quantize(hidden)?,
+                binding(&[(quantize as u64, 0), (0, 1)], &[]),
+                TaskGrid {
+                    rows_per_task: 1,
+                    tasks_per_tile: 1,
+                    last_block_only: true,
+                },
+                workers,
+                workers,
+            )?;
+            packed.ptr.cast()
+        } else {
+            b.x_norm.as_ptr().cast()
+        };
+        let call = builder.keep(ex::abi::Bf16Call {
+            activations,
+            weights: head.as_ptr(),
+            output: logits.cast(),
+            rows: 0,
+            row_count: &raw const builder.frame.rows,
+        });
+        builder.label("language-head-rows");
+        builder.grid(
+            Native::bf16_tile_selector(&kernel)?,
+            binding(&[(call as u64, 0), (0, 1)], &[]),
+            TaskGrid {
+                rows_per_task: kernel.tile().mr,
+                tasks_per_tile: kernel.n_tile_count(),
+                last_block_only: true,
+            },
+            workers,
+            workers,
+        )?;
+        for r in 0..rows {
+            builder.label("argmax-row");
+            builder.once(
+                Native::argmax_bf16()?,
+                binding(
+                    &[
+                        (unsafe { logits.add(r * padded) } as u64, 0),
+                        (unsafe { argmax.add(r) } as u64, 0),
+                        (true_vocab as u64, 0),
+                    ],
+                    &[],
+                ),
+            )?;
+        }
+        builder.int8_ready = false;
+        builder.final_only(false);
+        Ok(())
+    }
+
     /// The elementwise kernel `op` over `dim` values, compiled now (mount time).
     fn elem(
         &self,
@@ -3116,12 +4069,8 @@ impl Scheduler {
                     down_tiles: (dn_kernel.tile().mr, dn_kernel.n_tile_count()),
                     rule: ex::abi::RouteRule::Gemma,
                 };
-                builder.label("moe-route-rows");
-                builder.once(
-                    Native::moe_route_rows(spec)?,
-                    binding(&[(route_call as u64, 0)], &[]),
-                )?;
                 let team_all = (workers, if par_m1 { workers } else { 1 });
+                route_rows_nodes(builder, spec, route_call as u64, team_all)?;
                 let grid_index = |builder: &Builder| {
                     builder.last_grid().ok_or_else(|| {
                         ExecutionError("an expert GEMM node without a task grid".into())

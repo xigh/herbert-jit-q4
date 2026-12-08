@@ -58,6 +58,21 @@ pub(super) fn assemble(
     spec: &SdpaKernelSpec,
     pass: Option<Pass>,
 ) -> std::result::Result<Vec<u8>, EmitErr> {
+    assemble_with(spec, pass, false)
+}
+
+/// Where the indexed head keeps its list of positions (the `HOME` area, past `QK_SCALE`).
+const IX_HOME: i32 = HOME + 48;
+
+/// [`assemble`]; `ix` (the `Chained` form only): the head reads the K/V rows a u32 list names
+/// (`rax` at entry, `n` entries) from `k` and `v`, the first rows of the head, instead of `n`
+/// consecutive rows: the same operations on the same values in the same order
+/// (`emit_sdpa_indexed`).
+pub(super) fn assemble_with(
+    spec: &SdpaKernelSpec,
+    pass: Option<Pass>,
+    ix: bool,
+) -> std::result::Result<Vec<u8>, EmitErr> {
     let mut asm = CodeAssembler::new(64)?;
     let needs_constants = spec.exp == ExpStrategy::Inline;
     // The role table lives for the duration of emitting a blob. Each pass
@@ -74,7 +89,7 @@ pub(super) fn assemble(
             set_tail_masks(&mut asm, spec.shape)?;
             asm.mov(r10, rcx)?;
             let stashed = stash_scale(&mut asm, spec, &mut f)?;
-            emit_qk_pass(&mut asm, spec, &mut f, stashed)?;
+            emit_qk_pass(&mut asm, spec, &mut f, stashed, false)?;
             epilogue(&mut asm)?;
         }
         (SdpaForm::Split, Some(Pass::Softmax)) => {
@@ -107,7 +122,7 @@ pub(super) fn assemble(
             let sv = SvRegs::alloc(&mut f, spec)?;
             prologue(&mut asm, frame_bytes(spec, pass))?;
             set_tail_masks(&mut asm, spec.shape)?;
-            emit_sv(&mut asm, spec, &sv)?;
+            emit_sv(&mut asm, spec, &sv, false)?;
             epilogue(&mut asm)?;
         }
         // `emit_sdpa` has already ruled out this case.
@@ -123,6 +138,9 @@ pub(super) fn assemble(
             //
             let sink = f.low(SINK_ROLE)?;
             prologue(&mut asm, frame_bytes(spec, pass))?;
+            if ix {
+                asm.mov(qword_ptr(rsp + IX_HOME), rax)?; // the positions
+            }
             set_tail_masks(&mut asm, spec.shape)?;
             // Relocation: the passes destroy rdi/rsi/rdx/rcx.
             asm.mov(r10, r9)?; // n
@@ -136,7 +154,11 @@ pub(super) fn assemble(
                                                        // QK: rdi=q already, rsi=k already, rdx=scores, rcx=n
             asm.mov(rdx, rcx)?;
             asm.mov(rcx, r10)?;
-            emit_qk_pass(&mut asm, spec, &mut f, stashed)?;
+            if ix {
+                asm.mov(r9, rsi)?;
+                asm.mov(rsi, qword_ptr(rsp + IX_HOME))?;
+            }
+            emit_qk_pass(&mut asm, spec, &mut f, stashed, ix)?;
             // Softmax : rdi=scores, r11=nb
             let consts = if needs_constants {
                 Some(ExpConsts::alloc(&mut f)?)
@@ -167,9 +189,13 @@ pub(super) fn assemble(
             let sv = SvRegs::alloc(&mut f, spec)?;
             asm.mov(rdi, qword_ptr(rsp + HOME + 24))?;
             asm.mov(rsi, qword_ptr(rsp + HOME + 8))?;
+            if ix {
+                asm.mov(r9, rsi)?;
+                asm.mov(rsi, qword_ptr(rsp + IX_HOME))?;
+            }
             asm.mov(rdx, qword_ptr(rsp + HOME + 16))?;
             asm.mov(rcx, r10)?;
-            emit_sv(&mut asm, spec, &sv)?;
+            emit_sv(&mut asm, spec, &sv, ix)?;
             epilogue(&mut asm)?;
         }
         // ── one blob per head, online softmax ────────────────────────

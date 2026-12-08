@@ -88,6 +88,34 @@
 //!                        keeps int8); a chat model is not concerned
 //!   --tune emb.q4grid=8|7  an encoder's Q4 grid: `Q4_0`'s `signed max / -8` (8, the default) or
 //!                        `absmax / 7` (7)
+//!   --tune ple.ngram=auto|bf16|int8|PATH  Qwen4's n-gram rows: the Q4 table `ngram_q4b32.bin`,
+//!                        else the int8 table `ngram_int8.bin`, of the model's directory, the first
+//!                        that matches the checkpoint (auto, the default; the file used is said), the
+//!                        bf16 shards, the int8 table demanded, or the table at PATH
+//!                        (`herbert-qwen4-ngramq` and `herbert-qwen4-ngram8` write them)
+//!   --tune mtp.draft=N   Qwen4: N drafts of the checkpoint's MTP layer per verification (0, the
+//!                        default: not loaded), for the greedy requests and, with `mtp.sample=1`
+//!                        (the default), the sampled ones up to `mtp.max_temp` (others decode one
+//!                        token at a time, said in the log); the same tokens as without it.
+//!                        `mtp.vocab=N`: the draft among the first N tokens (0: all);
+//!                        `mtp.moe_slots=0|1`: a block's experts by slot (default 1)
+//!   --tune mtp.max_temp=T  Qwen4's MTP: a sampled request with the drafts only up to temperature
+//!                        T (default: no ceiling)
+//!   --tune mtp.probe=N   Qwen4's MTP, adaptive by measured time: tokens between two timings of
+//!                        the drafts (default 32; 0: off)
+//!   --tune mtp.inline=M  with mtp.probe: the drafts stopped when slower, 1 = the last window, 2 =
+//!                        the mean since they started (default), 3 = two windows in a row; 0: off
+//!   --tune mtp.min=N     with mtp.inline: the drafts never stopped before N tokens of a request
+//!                        (default 64; 0: from the first check)
+//!   --tune qsa.quant=0|1  Qwen4's QSA indexer projection in the int8 / Q4 form of --int8 / --q4
+//!                        (1, the default) or in bf16 (0); changes the bits beyond 2 051 positions
+//!   --tune qsa.indexed=0|1  Qwen4's sparse attention (x86-64 AVX-512): the selected K/V rows read
+//!                        in the cache by index (1, the default) or copied first (0); the same bits
+//!   --tune qsa.group=0|1  with qsa.indexed: the query heads of one K/V head in one grouped call
+//!                        (1, the default); the same bits
+//!   --tune q4.scale16=0|1|2  x86-64 with --q4: the Q4 groups' scales on 16 bits, after each
+//!                        group's codes (1, the default) or after an R16 block's codes (2); 0: f32
+//!                        scales; the same bits
 //!   --q4-grid7           with --q4: scale = absmax / 7 (codes in ±7) instead of the grid of Q4_0
 //!   --q4-grid8           with --q4: the grid of Q4_0, the default (accepted for older scripts)
 //!   --q4-head-int8       with --q4: the language head stays int8
@@ -96,7 +124,7 @@
 //!   --amx                AArch64: the bf16 projections of a block on Apple's AMX (the bits of the
 //!                        vector kernel)
 //!   --prefill-workers N  participants of the prefill (default: the whole pool)
-//!   --decode-workers N   participants of the decode (default: the whole pool)
+//!   --decode-workers N   participants of the decode (default: the whole pool; 8 on x86-64)
 //!   --pool-qos C         macOS: the QoS class of the pool's threads and of participant 0
 //!                        (interactive, initiated, default, utility, background; none: inherited,
 //!                        the default)
@@ -110,13 +138,16 @@
 //!                        (participants · N); 0 = static
 //!   --task-guided        AArch64: the chunk recomputed from the remaining tasks at every grab
 //!                        (--no-task-guided)
+//!   --x86-task-grain N   x86-64: the same ticket hand-out (`lock xadd`), off by default (0: the
+//!                        static split)
+//!   --x86-task-guided    x86-64 with --x86-task-grain: the guided chunks
 //!   --attn-kv-task, --no-attn-kv-task  x86-64: the prefill attention by tasks of one KV head,
 //!                        its query heads in turn on one participant, or one task per query head
 //!                        (default)
 //!   --moe-row-prefill    a mixture-of-experts model prefills one row at a time (x86-64 groups the
 //!                        rows by expert)
-//!   --prefill-pass N     rows of one prefill pass (default 256; 1024 on the 26B-A4B: more rows per
-//!                        expert)
+//!   --prefill-pass N     rows of one prefill pass (default by architecture: 2048 on Qwen4, 4096 on
+//!                        Qwen3.5/3.6 MoE, 1024 on Qwen2.5, 256 otherwise)
 //!   --deltanet-state bf16|f32  Qwen: the recurrent state rounded to bf16 each time it is stored
 //!                        (default, as the K/V cache), or kept in f32
 //!   --saved-states 0|1   the former name of `--side-slot`: 1 keeps one more conversation aside
@@ -148,6 +179,9 @@ struct Jit {
     /// Qwen: `--snapshots`, `--lanes`.
     snapshots: usize,
     lanes: usize,
+    /// Qwen: `--pins`, the stable prefixes (tools and system) kept apart from the lanes, K/V and
+    /// DeltaNet states.
+    pins: usize,
     /// `--tune emb.weights=16|4`: the projections of an embedding or reranking model in 16 bits or
     /// in Q4; `None`, the default: Q4, unless `--q4` or `--int8` says otherwise.
     emb_weights: Option<EmbWeights>,
@@ -401,8 +435,8 @@ impl Jit {
             let mut t = self.encoder_tuning();
             let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
             if t.kernels.prefill_pass == herbert_jit_q4::jit::schedule::PREFILL_PASS_DEFAULT {
-                t.kernels.prefill_pass = env("HERBERT_ENCODER_PASS")
-                    .unwrap_or(so.ctx.clamp(1, herbert_jit_q4::jit::DEFAULT_MAX_BATCH));
+                t.kernels.prefill_pass =
+                    env("HERBERT_ENCODER_PASS").unwrap_or(so.ctx.clamp(1, 2048));
             }
             let teams = env("HERBERT_ENCODER_TEAMS").unwrap_or(1) != 0;
             (t.kernels.elem_team, t.kernels.attn_chain_team) = (teams, teams);
@@ -449,6 +483,8 @@ impl Jit {
                 self.snapshots,
                 one as f64 / (1u64 << 20) as f64
             );
+            cpu.pins(self.pins);
+            eprintln!("[engine] {} pins of the stable prefixes (tools and system: their K/V and DeltaNet states, allocated when taken)", self.pins);
         }
         let desc = format!("threads {}", self.threads);
         herbert_serve::loaded(cpu, &dir, alias, so, self.build_info(), "herbert-jit", desc)
@@ -563,7 +599,7 @@ mod tests {
 
 fn serve(args: Vec<String>) {
     let usage = format!(
-        "herbert-jit-llama-serve [MODEL_DIR | org/name[@revision]] [--threads N] [--int8 | --q4 [--q4-grid7] [--q4-head-int8] [--q4-sse42]] [--prefill-workers N] [--decode-workers N] [--pool-qos C] [--prefill-executor E] [--decode-executor E] [--hybrid-spin N] [--task-grain N] [--task-guided] [--attn-kv-task] [--moe-row-prefill] [--amx] [--prefill-pass N] [--deltanet-state bf16|f32] [--saved-states 0|1] [--snapshots N] [--lanes N] [--tune emb.weights=16|4,emb.q4grid=8|7] {}",
+        "herbert-jit-llama-serve [MODEL_DIR | org/name[@revision]] [--threads N] [--int8 | --q4 [--q4-grid7] [--q4-head-int8] [--q4-sse42]] [--prefill-workers N] [--decode-workers N] [--pool-qos C] [--prefill-executor E] [--decode-executor E] [--hybrid-spin N] [--task-grain N] [--task-guided] [--x86-task-grain N] [--x86-task-guided] [--attn-kv-task] [--moe-row-prefill] [--amx] [--prefill-pass N] [--deltanet-state bf16|f32] [--saved-states 0|1] [--snapshots N] [--lanes N] [--pins N] [--tune emb.weights=16|4,emb.q4grid=8|7,ple.ngram=auto|bf16|int8|PATH,mtp.draft=N,mtp.vocab=N] {}",
         herbert_serve::USAGE
     );
     let threads = std::env::var("HERBERT_THREADS")
@@ -576,6 +612,7 @@ fn serve(args: Vec<String>) {
         saved_states: false,
         snapshots: 12,
         lanes: 2,
+        pins: 4,
         emb_weights: None,
         emb_grid7: false,
     }));
@@ -602,7 +639,10 @@ fn serve(args: Vec<String>) {
                 "--q4-head-int8" => o.tuning.kernels.neon.q4_head_int8 = true,
                 "--moe-row-prefill" => o.tuning.moe_row_prefill = true,
                 "--amx" => o.tuning.kernels.gemm_amx = true,
-                "--prefill-pass" => o.tuning.kernels.prefill_pass = num(value()?)?,
+                "--prefill-pass" => {
+                    o.tuning.kernels.prefill_pass = num(value()?)?;
+                    o.tuning.kernels.prefill_pass_explicit = true;
+                }
                 "--attn-kv-task" => o.tuning.kernels.attn_kv_task = true,
                 "--no-attn-kv-task" => o.tuning.kernels.attn_kv_task = false,
                 "--prefill-workers" => o.tuning.prefill_workers = Some(num(value()?)?),
@@ -629,6 +669,8 @@ fn serve(args: Vec<String>) {
                 }
                 "--task-grain" => o.tuning.kernels.task_grain = num(value()?)?,
                 "--task-guided" => o.tuning.kernels.task_guided = true,
+                "--x86-task-grain" => o.tuning.kernels.x86_task_grain = num(value()?)?,
+                "--x86-task-guided" => o.tuning.kernels.x86_task_guided = true,
                 "--no-task-guided" => o.tuning.kernels.task_guided = false,
                 "--deltanet-state" => {
                     o.tuning.kernels.deltanet_state_f32 = match value()?.as_str() {
@@ -644,6 +686,7 @@ fn serve(args: Vec<String>) {
                 },
                 "--snapshots" => o.snapshots = num(value()?)?,
                 "--lanes" => o.lanes = num(value()?)?.max(1),
+                "--pins" => o.pins = num(value()?)?,
                 "--tune" => {
                     for kv in value()?.split(',') {
                         match kv.trim() {
@@ -651,7 +694,69 @@ fn serve(args: Vec<String>) {
                             "emb.weights=4" | "emb.weights=q4" => o.emb_weights = Some(EmbWeights::Q4),
                             "emb.q4grid=7" => o.emb_grid7 = true,
                             "emb.q4grid=8" => o.emb_grid7 = false,
-                            other => return Err(format!("--tune {other}: this engine takes emb.weights=16|4, emb.q4grid=8|7")),
+                            other if other.starts_with("ple.ngram=") => o.tuning.ple_ngram = other["ple.ngram=".len()..].to_string(),
+                            other if other.starts_with("qwen4.prefetch=") => o.tuning.kernels.qwen4_prefetch = other["qwen4.prefetch=".len()..].parse().map_err(|e| format!("qwen4.prefetch: {e}"))?,
+                            other if other.starts_with("argmax.tasks=") => o.tuning.kernels.argmax_tasks = other["argmax.tasks=".len()..].parse().map_err(|e| format!("argmax.tasks: {e}"))?,
+                            other if other.starts_with("moe.out_chunks=") => o.tuning.kernels.moe_out_chunks = other["moe.out_chunks=".len()..].parse().map_err(|e| format!("moe.out_chunks: {e}"))?,
+                            "mtp.dec_cache=1" => o.tuning.kernels.mtp_dec_cache = true,
+                            other if other.starts_with("mtp.inline=") => o.tuning.kernels.mtp_inline = other["mtp.inline=".len()..].parse().map_err(|e| format!("mtp.inline: {e}"))?,
+                            other if other.starts_with("mtp.probe=") => o.tuning.kernels.mtp_probe = other["mtp.probe=".len()..].parse().map_err(|e| format!("mtp.probe: {e}"))?,
+                            other if other.starts_with("mtp.reprobe=") => o.tuning.kernels.mtp_reprobe = other["mtp.reprobe=".len()..].parse().map_err(|e| format!("mtp.reprobe: {e}"))?,
+                            other if other.starts_with("mtp.accept_min=") => o.tuning.kernels.mtp_accept_min = other["mtp.accept_min=".len()..].parse().map_err(|e| format!("mtp.accept_min: {e}"))?,
+                            other if other.starts_with("mtp.max_temp=") => o.tuning.kernels.mtp_max_temp_milli = (other["mtp.max_temp=".len()..].parse::<f32>().map_err(|e| format!("mtp.max_temp: {e}"))? * 1000.0).round() as u32,
+                            other if other.starts_with("quant.chunk=") => o.tuning.kernels.quant_chunk = other["quant.chunk=".len()..].parse().map_err(|e| format!("quant.chunk: {e}"))?,
+                            "qwen4.simd=0" => o.tuning.kernels.qwen4_simd = false,
+                            "qwen4.simd=1" => o.tuning.kernels.qwen4_simd = true,
+                            "qwen4.fuse=0" => o.tuning.kernels.qwen4_fuse = false,
+                            "qwen4.fuse=1" => o.tuning.kernels.qwen4_fuse = true,
+                            "qsa.indexed=0" => o.tuning.kernels.qsa_indexed = false,
+                            "qsa.indexed=1" => o.tuning.kernels.qsa_indexed = true,
+                            "ple.pread=0" => o.tuning.kernels.ple_pread = false,
+                            "ple.pread=1" => o.tuning.kernels.ple_pread = true,
+                            "ple.jit=0" => o.tuning.kernels.ple_jit = false,
+                            "ple.jit=1" => o.tuning.kernels.ple_jit = true,
+                            "ple.read=mmap" => (o.tuning.kernels.ple_jit, o.tuning.kernels.ple_ram) = (true, false),
+                            "ple.read=pread" => (o.tuning.kernels.ple_jit, o.tuning.kernels.ple_ram, o.tuning.kernels.ple_pread) = (false, false, true),
+                            "ple.read=ram" => (o.tuning.kernels.ple_jit, o.tuning.kernels.ple_ram) = (true, true),
+                            "qwen4.upmix=0" => o.tuning.kernels.qwen4_upmix = false,
+                            "qwen4.upmix=1" => o.tuning.kernels.qwen4_upmix = true,
+                            "qwen4.dec_fuse=0" => o.tuning.kernels.qwen4_dec_fuse = false,
+                            "qwen4.act_quant=0" => o.tuning.kernels.qwen4_act_quant = false,
+                            "qwen4.act_quant=1" => o.tuning.kernels.qwen4_act_quant = true,
+                            "qwen4.norm_quant=0" => o.tuning.kernels.qwen4_norm_quant = false,
+                            "qwen4.norm_quant=1" => o.tuning.kernels.qwen4_norm_quant = true,
+                            "qsa.group=0" => o.tuning.kernels.qsa_group = false,
+                            "qsa.group=1" => o.tuning.kernels.qsa_group = true,
+                            "qsa.quant=0" => o.tuning.kernels.qsa_quant = false,
+                            "qsa.quant=1" => o.tuning.kernels.qsa_quant = true,
+                            "mtp.sample=0" => o.tuning.kernels.mtp_sample = false,
+                            "mtp.sample=1" => o.tuning.kernels.mtp_sample = true,
+                            "moe.slots_fuse=0" => o.tuning.kernels.moe_slots_fuse = false,
+                            "moe.slots_fuse=1" => o.tuning.kernels.moe_slots_fuse = true,
+                            "proj.fuse_bf16=0" => o.tuning.kernels.x86_fuse_bf16 = false,
+                            "proj.fuse_bf16=1" => o.tuning.kernels.x86_fuse_bf16 = true,
+                            "proj.fuse_rows=0" => o.tuning.kernels.x86_fuse_rows = false,
+                            "proj.fuse_rows=1" => o.tuning.kernels.x86_fuse_rows = true,
+                            "proj.fuse=0" => o.tuning.kernels.x86_fuse = false,
+                            "proj.fuse=1" => o.tuning.kernels.x86_fuse = true,
+                            "qwen4.dec_fuse=1" => o.tuning.kernels.qwen4_dec_fuse = true,
+                            "qwen4.dec_upmix=0" => o.tuning.kernels.qwen4_dec_upmix = false,
+                            "qwen4.dec_upmix=1" => o.tuning.kernels.qwen4_dec_upmix = true,
+                            "qwen4.inject_q4=0" => o.tuning.kernels.qwen4_inject_q4 = false,
+                            "qwen4.inject_q4=1" => o.tuning.kernels.qwen4_inject_q4 = true,
+                            "moe.route_split=0" => o.tuning.kernels.moe_route_split = false,
+                            "moe.route_split=1" => o.tuning.kernels.moe_route_split = true,
+                            "mtp.moe_slots=0" => o.tuning.kernels.moe_slot_rows = false,
+                            "mtp.moe_slots=1" => o.tuning.kernels.moe_slot_rows = true,
+                            other if other.starts_with("mtp.draft=") => o.tuning.kernels.mtp_draft = other["mtp.draft=".len()..].parse().map_err(|e| format!("--tune {other}: {e}"))?,
+                            other if other.starts_with("mtp.vocab=") => o.tuning.kernels.mtp_vocab = other["mtp.vocab=".len()..].parse().map_err(|e| format!("--tune {other}: {e}"))?,
+                            other if other.starts_with("gemm.band=") => (o.tuning.kernels.gemm_band, o.tuning.kernels.gemm_band_explicit) = (other["gemm.band=".len()..].parse().map_err(|e| format!("--tune {other}: {e}"))?, true),
+                            other if other.starts_with("qwen4.band=") => o.tuning.kernels.qwen4_band = other["qwen4.band=".len()..].parse().map_err(|e| format!("--tune {other}: {e}"))?,
+                            other if other.starts_with("mtp.min=") => o.tuning.kernels.mtp_min = other["mtp.min=".len()..].parse().map_err(|e| format!("--tune {other}: {e}"))?,
+                            "q4.scale16=0" => o.tuning.kernels.q4_scale16 = 0,
+                            "q4.scale16=1" => o.tuning.kernels.q4_scale16 = 1,
+                            "q4.scale16=2" => o.tuning.kernels.q4_scale16 = 2,
+                            other => return Err(format!("--tune {other}: this engine takes emb.weights=16|4, emb.q4grid=8|7, ple.ngram=auto|bf16|int8|PATH, qwen4.simd=0|1, qwen4.fuse=0|1, qsa.indexed=0|1, ple.pread=0|1, ple.jit=0|1, ple.read=mmap|pread|ram, qwen4.upmix=0|1, qwen4.inject_q4=0|1, moe.route_split=0|1, mtp.draft=N, mtp.vocab=N, mtp.moe_slots=0|1, mtp.min=N, q4.scale16=0|1|2, gemm.band=ROWS, qwen4.band=ROWS")),
                         }
                     }
                 }

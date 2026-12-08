@@ -758,6 +758,7 @@ pub fn load_model(
             gemma: Some(gemma),
             qwen_moe: None,
             lfm3: None,
+            qwen4: None,
         });
     }
     let ((cos, sin), (full_ndims, fcos, fsin)) = rope_tables(&config);
@@ -785,6 +786,8 @@ pub fn load_model(
         gemma: Some(gemma_model),
         rope_nope: None,
         rope_sliding: None,
+        hc_mixer: None,
+        mtp: None,
     };
     Ok((config, model))
 }

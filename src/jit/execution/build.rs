@@ -21,6 +21,12 @@ pub(crate) struct Builder {
     /// The int8 activation buffer holds the quantization of the input the current group of
     /// projections reads.
     pub int8_ready: bool,
+    /// The labels of the next call of `projections_f32`, one per output (the profile's names;
+    /// `bf16-projection-f32` otherwise). Taken by that call.
+    pub f32_labels: Option<&'static [&'static str]>,
+    /// x86-64 (`Knobs::x86_prefetch`): the next fused projection node also prefetches `(ptr,
+    /// bytes)` on that many tasks.
+    pub prefetch_next: Option<(*const u8, usize, usize)>,
 }
 impl Builder {
     pub fn new(batch: usize) -> Result<Self, ExecutionError> {
@@ -52,6 +58,8 @@ impl Builder {
             layer: None,
             pending_label: None,
             int8_ready: false,
+            f32_labels: None,
+            prefetch_next: None,
         };
         let mut binding = TaskBinding::default();
         binding.arguments[0].base = &raw mut *result.frame as u64;

@@ -279,6 +279,16 @@ impl Scheduler {
                     * shape.hidden
             ]),
             buffers: Buffers::new(shape, budget, scores_stride, slots),
+            qwen4: shape.qwen4.map(|q| {
+                super::qwen4::Qwen4Buffers::new(
+                    q,
+                    shape.hidden,
+                    budget.kv_reserve_tokens,
+                    shape.n_kv_heads,
+                    shape.head_dim,
+                    budget.max_batch.max(1),
+                )
+            }),
             max_batch: budget.max_batch.max(1),
             scores_stride,
             shape,
@@ -312,11 +322,16 @@ impl Scheduler {
         // a block of `max_batch` rows asks for it: sized for the widest input
         // of a projection.
         let m = budget.max_batch.max(1);
+        // Qwen4: the mixers of the streams read `hc · hidden`, the PLE `ple_dim`.
+        let qwen4_k = shape
+            .qwen4
+            .map_or(0, |q| (q.hc * shape.hidden).max(q.ple_dim).max(q.lowrank));
         let widest_k = [
             shape.hidden,
             shape.q_dim(),
             shape.intermediate,
             delta.map_or(0, |d| d.value_dim),
+            qwen4_k,
         ]
         .into_iter()
         .max()
@@ -370,5 +385,9 @@ impl Scheduler {
     /// Bytes reserved by buffers.
     pub fn reserved_bytes(&self) -> usize {
         self.buffers.bytes()
+            + self
+                .qwen4
+                .as_ref()
+                .map_or(0, super::qwen4::Qwen4Buffers::bytes)
     }
 }

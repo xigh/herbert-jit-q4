@@ -50,7 +50,8 @@ fn is_mixer(op: &str) -> bool {
 }
 
 fn is_projection(op: &str) -> bool {
-    matches!(op, "bf16-projection" | "bf16-projection-f32")
+    // `bf16-projection-f32-…`: a projection named by its lowering (`Builder::f32_labels`).
+    op.starts_with("bf16-projection")
 }
 
 /// The sub-category of every node of the plan (plus the block-progress slot), from its label and
@@ -69,13 +70,8 @@ fn classify(labels: &[NodeLabel]) -> Vec<usize> {
         let s = if is_projection(op) {
             // The next node that is not the packing of activations.
             let next = labels[i + 1..].iter().map(|l| l.operation).find(|o| {
-                !matches!(
-                    *o,
-                    "quantize-activations"
-                        | "pack-activations"
-                        | "bf16-projection"
-                        | "bf16-projection-f32"
-                )
+                !matches!(*o, "quantize-activations" | "pack-activations")
+                    && !o.starts_with("bf16-projection")
             });
             if next.is_some_and(|o| o.starts_with("moe-route")) {
                 sub("gemm-router")
@@ -103,8 +99,14 @@ fn classify(labels: &[NodeLabel]) -> Vec<usize> {
                 | "quantize-head-activations" => sub("gemm-prep"),
                 "short-convolution" => sub("recurrent"),
                 o if o.starts_with("delta-") || o.starts_with("mamba-") => sub("recurrent"),
-                "moe-route" | "moe-route-rows" | "moe-combine" | "moe-combine-rows"
-                | "moe-qwen-out" | "moe-activation" => sub("moe-routing"),
+                "moe-route"
+                | "moe-route-rows"
+                | "moe-route-select-rows"
+                | "moe-route-copy-rows"
+                | "moe-combine"
+                | "moe-combine-rows"
+                | "moe-qwen-out"
+                | "moe-activation" => sub("moe-routing"),
                 "block-begin" | "block-end" | "layer-end" | "block-progress" => sub("block"),
                 "rms-norm"
                 | "elementwise-binary"
@@ -780,4 +782,13 @@ mod tests {
             ]
         );
     }
+}
+
+/// `HERBERT_DECODE_PROFILE=N`: the decode regime stamped, for calls of at most `N` tokens (0: not
+/// asked).
+pub fn decode_requested() -> usize {
+    std::env::var("HERBERT_DECODE_PROFILE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }

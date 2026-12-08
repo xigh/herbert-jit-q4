@@ -32,6 +32,73 @@ pub struct Model {
     /// rotated), `[positions, rotary_ndims / 2]`; `cos_cache` and `sin_cache` are then the
     /// full layers' zero-tail tables.
     pub rope_sliding: Option<(crate::core::avec::AVec<f32>, crate::core::avec::AVec<f32>)>,
+    /// Qwen4: the model's last gated mixer of the streams (`hyper_connection_mixer`, no
+    /// injection), which feeds the head in place of the final norm.
+    pub hc_mixer: Option<Hyper>,
+    /// Qwen4: the checkpoint's multi-token prediction layer (`mtp.*`), loaded under `--tune
+    /// mtp.draft=N` (N > 0).
+    pub mtp: Option<Mtp>,
+}
+
+/// Qwen4's MTP (vLLM `qwen4_exp/*/mtp.py`): `x_s = fc_hidden · ((1 + w_h)·rms(H))_s + fc_embedding
+/// · ((1 + w_e)·rms(e))` over the main model's streams `H` (one norm over the `hc · hidden` values)
+/// and the next token's embedding `e`, then one attention + experts layer of the model's form and a
+/// last mixer of the streams without injection before the head.
+pub struct Mtp {
+    pub layer: DecoderLayer,
+    /// `fc_embedding`, `fc_hidden`, `[hidden, hidden]`.
+    pub fc_embedding: PackedBf16R16Weight,
+    pub fc_hidden: PackedBf16R16Weight,
+    /// `pre_fc_norm_embedding` `[hidden]`, `pre_fc_norm_hidden` `[hc · hidden]`.
+    pub norm_embedding: crate::core::avec::AVec<BF16>,
+    pub norm_hidden: crate::core::avec::AVec<BF16>,
+    /// `mtp.hyper_connection_mixer`.
+    pub mixer: Hyper,
+}
+
+/// Qwen4: one gated mixer of the residual streams (`Qwen4MoeTextGatedResidual`).
+pub struct Hyper {
+    /// `hc_norm`, `[hc · hidden]`: the `(1 + w)` of each stream's RMS norm.
+    pub norm: crate::core::avec::AVec<BF16>,
+    /// `input_mix_weight_down`, `[lowrank, hc · hidden]`.
+    pub down: PackedBf16R16Weight,
+    /// `block_inject_weight`, `[hc, hc · hidden]`, zero-padded to sixteen rows; `None` on the
+    /// model's last mixer.
+    pub inject: Option<PackedBf16R16Weight>,
+    /// `input_mix_weight_up`, `[hc · hidden, lowrank]`.
+    pub up: PackedBf16R16Weight,
+}
+
+/// Qwen4: the n-gram embedding's layer (`Qwen4MoeTextPLELayer`), beyond its table (read on the
+/// host).
+pub struct Qwen4Ple {
+    /// `key_proj`, `[hc · hidden, ple_dim]`, and `value_proj`, `[hidden, ple_dim]`.
+    pub key: PackedBf16R16Weight,
+    pub value: PackedBf16R16Weight,
+    /// `norm_key`, `norm_query`, `norm_conv`, `[hc · hidden]` each.
+    pub norm_key: crate::core::avec::AVec<BF16>,
+    pub norm_query: crate::core::avec::AVec<BF16>,
+    pub norm_conv: crate::core::avec::AVec<BF16>,
+    /// `conv1d`, `[hc · hidden][taps]`, f32.
+    pub conv: crate::core::avec::AVec<f32>,
+}
+
+/// Qwen4: what a layer adds, its two mixers of the streams and its PLE.
+pub struct Qwen4Layer {
+    pub attn: Hyper,
+    pub mlp: Hyper,
+    pub ple: Option<Qwen4Ple>,
+    /// The QSA indexer, on the attention layers.
+    pub indexer: Option<Qwen4Indexer>,
+}
+
+/// Qwen4: an attention layer's QSA indexer (`Qwen4MoeTextQSAIndexer`).
+pub struct Qwen4Indexer {
+    /// `index_qk_proj`, `[(heads + 1) · dim, hidden]`: the query heads then the key.
+    pub qk: PackedBf16R16Weight,
+    /// `q_layernorm`, `k_layernorm`, `[dim]`.
+    pub q_norm: crate::core::avec::AVec<BF16>,
+    pub k_norm: crate::core::avec::AVec<BF16>,
 }
 
 /// The `rotary_ndims` of a layer without position (SmolLM3): its first 16 pairs turn by an angle of
@@ -51,6 +118,8 @@ pub struct DecoderLayer {
     pub qwen_moe: Option<QwenMoe>,
     /// LFM3 only.
     pub lfm3: Option<Lfm3Layer>,
+    /// Qwen4 only.
+    pub qwen4: Option<Qwen4Layer>,
 }
 
 /// What an LFM3 layer has beyond LFM2's.

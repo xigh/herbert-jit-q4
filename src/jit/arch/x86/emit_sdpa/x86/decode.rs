@@ -60,6 +60,7 @@ pub(super) fn emit_qk(
     asm: &mut CodeAssembler,
     spec: &SdpaKernelSpec,
     r: &QkRegs,
+    ix: bool,
 ) -> std::result::Result<(), IcedError> {
     let nv = spec.shape.vecs();
     let row_bytes = spec.shape.kv_row_bytes() as i32;
@@ -76,7 +77,17 @@ pub(super) fn emit_qk(
     for a in &r.acc {
         asm.vxorps(ZMM[a.idx()], ZMM[a.idx()], ZMM[a.idx()])?;
     }
-    if spec.pf_dist > 0 {
+    // Indexed (`ix`): `rsi` walks the u32 positions, `r9` is the head's first row of K; the row's
+    // address in `rax`.
+    let kb = if ix {
+        asm.mov(eax, dword_ptr(rsi))?;
+        asm.imul_3(rax, rax, row_bytes)?;
+        asm.add(rax, r9)?;
+        rax
+    } else {
+        rsi
+    };
+    if spec.pf_dist > 0 && !ix {
         asm.prefetcht0(byte_ptr(rsi + row_bytes * spec.pf_dist as i32))?;
     }
     // A zmm holds 32 bf16. `vdpbf16ps acc, k, [q]` accumulates the 32
@@ -84,7 +95,7 @@ pub(super) fn emit_qk(
     let n32 = nv.div_ceil(2);
     for c in 0..n32 {
         let t = r.tmp[c % 4].idx();
-        load_bf16_block(asm, spec.shape, c, t, zmmword_ptr(rsi + (c * 64) as i32))?;
+        load_bf16_block(asm, spec.shape, c, t, zmmword_ptr(kb + (c * 64) as i32))?;
         dot_bf16_block(
             asm,
             spec.shape,
@@ -112,7 +123,7 @@ pub(super) fn emit_qk(
     hsum(asm, r.acc[0], r.tmp[0])?;
     asm.vmulss(XMM[a0], XMM[a0], XMM[r.scale.x()])?;
     asm.vmovss(dword_ptr(rdx), XMM[a0])?;
-    asm.add(rsi, row_bytes)?;
+    asm.add(rsi, if ix { 4 } else { row_bytes })?;
     asm.add(rdx, 4)?;
     asm.dec(rcx)?;
     asm.jnz(loop_top)?;
@@ -337,6 +348,7 @@ pub(super) fn emit_sv(
     asm: &mut CodeAssembler,
     spec: &SdpaKernelSpec,
     r: &SvRegs,
+    ix: bool,
 ) -> std::result::Result<(), IcedError> {
     let nv = spec.shape.vecs();
     let row_bytes = spec.shape.kv_row_bytes() as i32;
@@ -377,12 +389,21 @@ pub(super) fn emit_sv(
     asm.jz(done)?;
     asm.set_label(&mut loop_top)?;
     asm.vbroadcastss(ZMM[score], dword_ptr(rdi))?;
-    if spec.pf_dist > 0 {
+    // Indexed (`ix`): as `emit_qk`, `r9` the head's first row of V.
+    let vb = if ix {
+        asm.mov(eax, dword_ptr(rsi))?;
+        asm.imul_3(rax, rax, row_bytes)?;
+        asm.add(rax, r9)?;
+        rax
+    } else {
+        rsi
+    };
+    if spec.pf_dist > 0 && !ix {
         asm.prefetcht0(byte_ptr(rsi + row_bytes * spec.pf_dist as i32))?;
     }
     for c in 0..nv {
         let t = r.tmp[c % 4];
-        load_bf16_f32_at(asm, spec.shape, c, t.into(), rsi, (c * 32) as i32)?;
+        load_bf16_f32_at(asm, spec.shape, c, t.into(), vb, (c * 32) as i32)?;
         if c < n_reg {
             asm.vfmadd231ps(ZMM[acc(c)], ZMM[t.idx()], ZMM[score])?;
         } else {
@@ -396,7 +417,7 @@ pub(super) fn emit_sv(
         }
     }
     asm.add(rdi, 4)?;
-    asm.add(rsi, row_bytes)?;
+    asm.add(rsi, if ix { 4 } else { row_bytes })?;
     asm.dec(rcx)?;
     asm.jnz(loop_top)?;
     asm.set_label(&mut done)?;

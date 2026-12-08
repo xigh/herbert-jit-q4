@@ -40,8 +40,11 @@ pub mod ir;
 pub mod knobs;
 pub mod listing;
 pub mod model;
+pub mod ngram8;
+pub mod ngramq;
 pub mod options;
 pub mod perf_map;
+pub mod qwen4;
 pub mod recurrence;
 pub mod schedule;
 // What every target emits: the specifications and their ABIs.
@@ -131,13 +134,14 @@ pub fn engine_supported() -> bool {
 }
 pub use ir::{Decline, ExpStrategy, GemmShape, SdpaForm, SdpaShape, TileShape};
 pub use model::{
-    DeltaBudget, GemmaModelWeights, Instantaneous, KvLane, ModelBudget, ModelWeights, PlanKv,
-    PleWeights, Progression, Recurrence, RopeTableSet, Runner, Standalone,
+    DeltaBudget, GemmaModelWeights, Instantaneous, KvLane, ModelBudget, ModelWeights, MtpStats,
+    MtpWeights, PlanKv, PleWeights, Progression, Recurrence, RopeTableSet, Runner, Standalone,
 };
 pub use schedule::{
     prefill_pass, Activation, Budget, Buffers, DeltaShape, DeltaWeights, GemmaLayerWeights,
-    GemmaShape, LayerWeights, Lfm3LayerWeights, Mixer, ModelShape, MoeLayerWeights, MoeShape,
-    PleLayerWeights, QwenMoeLayerWeights, QwenMoeShape, Scheduler, DEFAULT_MAX_BATCH,
+    GemmaShape, HyperWeights, LayerWeights, Lfm3LayerWeights, Mixer, ModelShape, MoeLayerWeights,
+    MoeShape, PleLayerWeights, QsaShape, Qwen4IndexerWeights, Qwen4LayerWeights, Qwen4PleWeights,
+    Qwen4Shape, QwenMoeLayerWeights, QwenMoeShape, Scheduler, DEFAULT_MAX_BATCH,
 };
 pub use sdpa::{head_kernel, prefill_kernel, sdpa_rows, CompiledSdpa, CompiledSdpaPrefill};
 

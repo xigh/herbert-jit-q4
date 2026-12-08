@@ -24,7 +24,7 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn load(model_dir: &Path) -> Result<Tokens> {
-        let path = model_dir.join("tokenizer.json");
+        let path = herbert_chat::family::model_file(model_dir, "tokenizer.json");
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| HerbertError::ModelLoad(format!("{}: {e}", path.display())))?;
         let required = |name: &str| -> Result<u32> {

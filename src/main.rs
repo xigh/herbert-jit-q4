@@ -73,8 +73,8 @@
 //!   --gemm-tile MRxNR    pin the vector GEMM tile (default: the ISA's)
 //!   --prefill-pass N     rows of one prefill pass (default 256)
 //!   --prefill-workers N  participants of the prefill (default: the whole pool)
-//!   --decode-workers N   participants of the decode (default: the whole pool; 16 on a Mac with
-//!                        more than 16 P cores)
+//!   --decode-workers N   participants of the decode (default: the whole pool; 8 on x86-64; 16 on a
+//!                        Mac with more than 16 P cores)
 //!   --attn-block, --no-attn-block  prefill attention by blocks of 16 queries, as two GEMMs
 //!                        (AArch64 default), or row by row
 //!   --elem-team          norms and residual additions on the whole team
@@ -347,7 +347,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     nr: number(flag, nr.to_string())?,
                 });
             }
-            "--prefill-pass" => o.tuning.kernels.prefill_pass = number(flag, value()?)?,
+            "--prefill-pass" => {
+                o.tuning.kernels.prefill_pass = number(flag, value()?)?;
+                o.tuning.kernels.prefill_pass_explicit = true;
+            }
             "--prefill-workers" => o.tuning.prefill_workers = Some(number(flag, value()?)?),
             "--decode-workers" => o.tuning.decode_workers = Some(number(flag, value()?)?),
             "--attn-block" => o.tuning.kernels.attn_block = true,

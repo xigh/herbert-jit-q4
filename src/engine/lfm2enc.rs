@@ -314,6 +314,16 @@ impl Lfm2Enc {
             return Err(HerbertError::Backend("bidirectional LFM2: the encoder's short convolution is emitted for x86-64 (AVX2 or AVX-512) only".into()));
         }
         crate::pool::power::opt_out_of_power_throttling();
+        // `HERBERT_LFM2_Q4_SEARCH=1` (searched Q4 scales, off `Q4_0`'s grid): `q4.scale16` (16-bit
+        // scales, the grid's only) off for this engine, decided before the knobs whatever
+        // the weights' order.
+        let mut tuning = tuning.clone();
+        if std::env::var("HERBERT_LFM2_Q4_SEARCH").is_ok_and(|v| v == "1")
+            && tuning.kernels.q4_scale16 != 0
+        {
+            tuning.kernels.q4_scale16 = 0;
+            eprintln!("[lfm2enc] HERBERT_LFM2_Q4_SEARCH=1: q4.scale16=0 (f32 scales)");
+        }
         tuning.install()?;
         if threads > 0 {
             crate::pool::thread_pool::configure_global_pool(threads)

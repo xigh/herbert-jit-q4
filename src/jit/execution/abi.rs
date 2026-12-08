@@ -30,10 +30,18 @@ pub struct Bf16Call {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Bf16MultiCall {
-    /// The calls of the parts; `count` of them are live.
-    pub calls: [Bf16Call; 4],
+    /// The calls of the parts; `count` of them are live (at most four on AArch64, sixteen on
+    /// x86-64: the decode's expert slots, `Knobs::moe_slots_fuse`, the router's sixteen
+    /// blocks, `Knobs::x86_fuse`).
+    pub calls: [Bf16Call; 16],
     /// How many parts the node has.
     pub count: usize,
+    /// x86-64 (`Knobs::x86_prefetch`): bytes at `prefetch` that the node's last tasks bring into
+    /// the caches (the weights of a projection that follows), `prefetch_bytes` of them split
+    /// among those tasks; 0 = none.
+    pub prefetch: *const u8,
+    /// The bytes at `prefetch`.
+    pub prefetch_bytes: usize,
 }
 
 /// The packing of `A` for the matrix engine: `source` row-major `[rows, K]`
@@ -423,6 +431,20 @@ pub(crate) struct NormCall {
 /// The most experts a token uses.
 pub const MAX_TOP_K: usize = 8;
 
+/// The router of a block in three nodes (`Knobs::moe_route_split`, x86-64), in place of the one
+/// task of `moe_route_rows`: the same values, the same places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutePart {
+    /// `(call, row)`: the row's selection, softmax and scale, its weights and experts
+    /// (`weights_out`, `ids`).
+    Select,
+    /// `(call)`: the rows of each expert counted from `ids`, its calls and grids set, then the
+    /// place of every `(row, k)` in order (`pos_out`), `total`.
+    Place,
+    /// `(call, row)`: the row copied to each of its places in `gathered`.
+    Copy,
+}
+
 /// How a router turns the scores of a row into the weights of its `top_k` experts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteRule {
@@ -597,4 +619,419 @@ pub struct QwenOutCall {
     pub shared: *const u16,
     /// The residual, `dim` bf16 per row, updated in place.
     pub x: *mut u16,
+}
+
+/// What Qwen4's PLE kernel reads and writes (`arch::x86::execution::qwen4::ple`), one task per
+/// stream.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4PleCall {
+    /// The residual streams, `[hc][hidden]` f32, updated in place.
+    pub streams: *mut f32,
+    /// `[key_proj · e; value_proj · e]`, `hc · hidden + hidden` f32.
+    pub kv: *const f32,
+    /// `norm_key`, `[hc][hidden]` bf16.
+    pub wk: *const u16,
+    /// `norm_query`, `[hc][hidden]` bf16.
+    pub wq: *const u16,
+    /// `norm_conv`, `[hc][hidden]` bf16.
+    pub wc: *const u16,
+    /// The depthwise conv's taps, `[hc · hidden][taps]` f32.
+    pub conv: *const f32,
+    /// The conv's history, `[hc · hidden][(taps − 1) · dilation]` f32, oldest first.
+    pub state: *mut f32,
+    /// The tables of the emitted exponential (`math_data::TABLES`, kept by the plan).
+    pub tables: *const u8,
+}
+
+/// What Qwen4's emitted n-gram gather reads and writes (`arch::x86::execution::ngram`): the block's
+/// tokens, the token history, and per PLE layer its table in the mapped file and its PLE input.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4NgramCall {
+    /// `&CallFrame::token_cursor`: the block's first token.
+    pub cursor: *const *const u32,
+    /// `&CallFrame::rows`: the block's rows.
+    pub rows: *const usize,
+    /// The history before the block, `ngram` u64 words: the `ngram − 1` last tokens (`[0]` the
+    /// latest), then the tokens of the current segment before the next one (`seg`, as
+    /// `jit::qwen4::Ngram`'s). Read by the gather, advanced over the block's tokens by the
+    /// advance node after it.
+    pub hist: *mut u64,
+    /// Per PLE layer, [`Qwen4NgramSpec::layer_words`] u64: the address of its table's first
+    /// record, the address of its PLE input (`[rows][ple_dim]` bf16), the `ngram` multipliers,
+    /// the `heads` sizes, the `heads` offsets (i64).
+    pub layers: *const u64,
+}
+
+/// How an n-gram table stores a row of `dim` values (`jit::ngramq::Codec`'s two the gather emits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4NgramCodec {
+    /// `ngramq`'s `q4b{block}`: `dim / block` f16 `d`, then `dim / 2` bytes of nibbles (low
+    /// first): `(q − 8) · d`.
+    Q4 {
+        /// Values per block.
+        block: usize,
+    },
+    /// `ngram8`'s: an f16 scale, then `dim` int8: `q · s`.
+    Int8,
+}
+
+/// The geometry of Qwen4's emitted n-gram gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4NgramSpec {
+    /// The n-gram order (the history holds `ngram − 1` tokens).
+    pub ngram: usize,
+    /// Heads per order (`heads = (ngram − 1) · heads_per_ngram` rows per token and layer).
+    pub heads_per_ngram: usize,
+    /// PLE layers.
+    pub layers: usize,
+    /// Values of a row.
+    pub dim: usize,
+    /// The record of a row.
+    pub codec: Qwen4NgramCodec,
+    /// The end of a segment.
+    pub eos: u32,
+    /// Test only: the gather writes each row's global index (u64, `[rows][layers][heads]`, at the
+    /// layer's PLE input address) instead of its values.
+    pub rows_only: bool,
+}
+
+impl Qwen4NgramSpec {
+    /// Rows per token and layer.
+    pub fn heads(&self) -> usize {
+        (self.ngram - 1) * self.heads_per_ngram
+    }
+    /// A layer's descriptor in [`Qwen4NgramCall::layers`].
+    pub fn layer_words(&self) -> usize {
+        2 + self.ngram + 2 * self.heads()
+    }
+    /// The bytes of a record.
+    pub fn record_bytes(&self) -> usize {
+        match self.codec {
+            Qwen4NgramCodec::Q4 { block } => 2 * (self.dim / block) + self.dim / 2,
+            Qwen4NgramCodec::Int8 => 2 + self.dim,
+        }
+    }
+}
+
+/// What Qwen4's QSA indexer kernels read and write (`arch::x86::execution::qsa`), one attention
+/// layer, one row per block.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QsaCall {
+    /// The row's position (`CallFrame::position`: one row per block).
+    pub position: *const usize,
+    /// `index_qk_proj · x`, `[heads + 1][dim]` f32: the query heads, then the key.
+    pub qk: *const f32,
+    /// The query heads normed and turned, `[heads][dim]` f32.
+    pub q: *mut f32,
+    /// `q_layernorm`, `[dim]` bf16.
+    pub wq: *const u16,
+    /// `k_layernorm`, `[dim]` bf16.
+    pub wk: *const u16,
+    /// The RoPE cosines in f32, `[positions][rotary_ndims / 2]`.
+    pub cos: *const f32,
+    /// The sines, as `cos`.
+    pub sin: *const f32,
+    /// The raw keys of the incomplete group, `[compress][dim]` f32, slot `position % compress`.
+    pub tail: *mut f32,
+    /// The compressed keys, `[groups][dim]` f32 (in the K/V reservation of the layer).
+    pub keys: *mut f32,
+    /// The groups' scores, `[groups]` f32.
+    pub scores: *mut f32,
+    /// The positions the attention sees, ascending, `[budget + compress − 1]`.
+    pub index: *mut u32,
+    /// Their count; 0 while every position is visible.
+    pub count: *mut usize,
+    /// `count − 1`: the attention's `past` beyond the dense part.
+    pub past: *mut usize,
+    /// The layer's attention call, whose `keys`, `values`, `kv_stride` and `past` the selection
+    /// sets every block: the cache and the position while every position is visible, the
+    /// gathered rows and `past` beyond.
+    pub attention: *mut AttentionCall,
+    /// The layer's cached keys, head-major, `cache_stride` bf16 per KV head.
+    pub cache_keys: *const u16,
+    /// Its cached values, as the keys.
+    pub cache_values: *const u16,
+    /// bf16 per KV head of the cache.
+    pub cache_stride: usize,
+    /// The gathered keys, head-major, `scratch_stride` bf16 per KV head.
+    pub scratch_keys: *mut u16,
+    /// The gathered values, as the keys.
+    pub scratch_values: *mut u16,
+    /// bf16 per KV head of the gathered rows.
+    pub scratch_stride: usize,
+    /// `[sparse selections, those with more groups at the threshold than places left]`, counted.
+    pub stats: *mut u64,
+}
+
+/// The constants of Qwen4's QSA indexer kernels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QsaSpec {
+    /// Query heads of the indexer.
+    pub heads: usize,
+    /// Its head width.
+    pub dim: usize,
+    /// Pairs the RoPE turns (`rotary_ndims / 2`), on the first `2·half` dims.
+    pub half: usize,
+    /// Tokens per group.
+    pub compress: usize,
+    /// Groups kept.
+    pub groups: usize,
+    /// The RMS norms' epsilon.
+    pub eps: f32,
+    /// The attention's KV heads (the gather).
+    pub kv_heads: usize,
+    /// The attention's head width.
+    pub head_dim: usize,
+    /// Tasks of the score and gather grids.
+    pub tasks: usize,
+}
+
+/// Which QSA kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaKernel {
+    /// `(call, head)`: the query head normed and turned.
+    Query,
+    /// `(call)`: the raw key into the tail; at a group's last token, the group's key.
+    Key,
+    /// `(call, task)`: the scores of a slice of the complete groups.
+    Score,
+    /// `(call)`: the top groups, the positions, the attention call.
+    Select,
+    /// `(call, task)`: a slice of the selected rows into the scratch.
+    Gather,
+}
+
+// ── Qwen4: the block prefill (several rows per block) ─────────────────────
+
+/// Qwen4's row kernels of a block of several rows (`arch::x86::execution::qwen4`): each is the
+/// one-row kernel of the decode, its operations in the same order, behind a prologue that splits
+/// the task index into (row, tile) and moves each pointer by its row's and its tile's offsets. The
+/// task index is the argument after the kernel's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)] // the fields as the one-row kernels' (`qwen4.rs`, `qsa.rs`)
+pub enum Qwen4Rows {
+    /// `(streams, w, hn, task)`, `xmm0` eps; task = row · hc + stream.
+    Norm { hc: usize, h: usize },
+    /// `(streams, w, hn, task)`, `xmm0` eps; task = row, its `hc` streams' sums of squares
+    /// interleaved (each in its order: the bits of `Norm`). x86-64 with `Knobs::qwen4_simd`.
+    NormStreams { hc: usize, h: usize },
+    /// `(tables, up, hn, xn, task)`, `xmm0` 1/hc; task = row · (h / count) + column block.
+    Mix { hc: usize, h: usize, count: usize },
+    /// `(streams, x, task)`; task = row · hc + stream.
+    Init { hc: usize, h: usize },
+    /// `(tables, streams, y, gate, zero, task)`, `xmm0` 1/hc; task = row · hc + stream; `zero`
+    /// cleared by slices of `zero_len` (`h / hc`) when not null. `gate` is `[rows][16]`.
+    Inject {
+        hc: usize,
+        h: usize,
+        zero_len: usize,
+    },
+    /// `(call: *const Qwen4PleRowsCall, task)`: passes 1 to 3 of the PLE on (row, stream), `σ(g)`
+    /// and `1 / rms(gv)` into `gates`; task = row · hc + stream.
+    PleGate { hc: usize, h: usize, eps: f32 },
+    /// `(call: *const Qwen4PleRowsCall, task)`: pass 4 of the PLE on `chunk` channels, the block's
+    /// rows in order (the conv's history advanced row by row); task = channel block.
+    PleConv {
+        hc: usize,
+        h: usize,
+        taps: usize,
+        dilation: usize,
+        chunk: usize,
+    },
+    /// `(call: *const Qwen4InjectNormCall, task)`, task = row: `Inject` on the row's `hc` streams
+    /// then `NormStreams` on them (the same operations: the bits of the two nodes). x86-64
+    /// with `Knobs::qwen4_simd`.
+    InjectNorm { hc: usize, h: usize },
+    /// `(call: *const Qwen4InjectNormCall, task)`, task = stream, one row (the decode,
+    /// `Knobs::qwen4_dec_fuse`): the injection of `hc_inject` into stream `task` (its gate
+    /// `gate[task]`, the `hidden / hc` bf16 of `zero` at `task · hidden / hc` cleared) then
+    /// the norm of that stream (the bits of the two nodes). x86-64 with `Knobs::qwen4_simd`.
+    InjectNormStream { hc: usize, h: usize },
+    /// `(stacked, dn, dinj, task)`, task = row: the row of `[down; inject] · hn` (`lowrank + 16`
+    /// f32, `Knobs::qwen4_inject_q4`) split into its `lowrank` values in `dn` and its 16 in
+    /// `dinj`.
+    Split { lowrank: usize },
+    /// `(dst, src)`: `bytes` bytes copied.
+    Copy { bytes: usize },
+    /// `(src, dst, task)`, task = row: the router's scores of a block of `layout` rows (`[experts
+    /// / 16][layout][16]` bf16, as its projections write them) into `[row][experts]` (Qwen4's
+    /// MTP verification, one route per row).
+    Scores { layout: usize, experts: usize },
+}
+
+/// What Qwen4's `up` projection fused with the mix reads and writes (`Knobs::qwen4_upmix`, x86-64):
+/// task = column block · row tiles + row tile, as a projection's; per participant, a scratch of
+/// `mr` rows of `ldc` bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4UpMixCall {
+    /// The quantized `u` (the activations the projection reads).
+    pub activations: *const u8,
+    /// `up`'s packed weights.
+    pub weights: *const u8,
+    /// The block's rows.
+    pub rows: *const usize,
+    /// The normed streams, `[rows][hc][hidden]` bf16.
+    pub hn: *const u16,
+    /// The block's input, `[rows][hidden]` bf16.
+    pub xn: *mut u16,
+    /// The tables of the emitted exponential.
+    pub tables: *const u8,
+    /// `1 / hc`.
+    pub inv: f32,
+}
+
+/// Qwen4's mixer of the streams on a band of rows (`Knobs::qwen4_band`,
+/// `x86::execution::qwen4::mixer_band`): the calls of its five steps, each a node's call of its own
+/// (`Bf16Call`s and `Qwen4UpMixCall` copied and offset to the band by the kernel).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4MixerBandCall {
+    /// The block's rows.
+    pub rows: *const usize,
+    /// The injection and norm of every row ([`Qwen4Rows::InjectNorm`], task = row).
+    pub inject_norm: *const Qwen4InjectNormCall,
+    /// `down` (int8 / Q4, the quantized normed streams to `dn`), for the block's row 0.
+    pub down: Bf16Call,
+    /// The injection logits (bf16, `hn` to `dinj`), for row 0; its weights null when the mixer has
+    /// none.
+    pub inject: Bf16Call,
+    /// The emitted exponential's tables.
+    pub tables: *const u8,
+    /// `down`'s output, `[rows][lowrank]` f32.
+    pub dn: *const f32,
+    /// The activation, `[rows][lowrank]` bf16.
+    pub u: *mut u16,
+    /// The quantization of `u` (task = row).
+    pub quant: *const PackCall,
+    /// `up` and the mix, for row 0 (its `rows` replaced by the band's).
+    pub up: Qwen4UpMixCall,
+    /// `1 / hc`.
+    pub inv: f32,
+}
+
+/// What [`Qwen4Rows::InjectNorm`] reads and writes (task = row): the injection of `y` into the
+/// row's streams, then the norm of the next mixer of the streams on them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4InjectNormCall {
+    /// The tables of the emitted exponential.
+    pub tables: *const u8,
+    /// The residual streams, `[rows][hc][hidden]` f32, updated in place.
+    pub streams: *mut f32,
+    /// The block's output, `[rows][hidden]` bf16.
+    pub y: *const u16,
+    /// The injection logits, `[rows][16]` f32.
+    pub gate: *const f32,
+    /// Cleared, `[rows][hidden]` bf16, when not null.
+    pub zero: *mut u16,
+    /// The next mixer's norm weights, `[hc][hidden]` bf16.
+    pub w: *const u16,
+    /// The normed streams, `[rows][hc][hidden]` bf16.
+    pub hn: *mut u16,
+    /// The norm's epsilon.
+    pub eps: f32,
+    /// `1 / hc`.
+    pub inv: f32,
+    /// `Knobs::qwen4_norm_quant` (x86-64): when not null, the normed streams quantized there as
+    /// the int8 activations of the next projections (`[rows][a_row_bytes(hc·hidden)]`,
+    /// `int8::quantize`'s bytes); else nothing.
+    pub quant: *mut u8,
+}
+
+/// What the PLE's row kernels read and write ([`Qwen4Rows::PleGate`], [`Qwen4Rows::PleConv`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(missing_docs)] // the fields as the one-row kernels' (`qwen4.rs`, `qsa.rs`)
+pub struct Qwen4PleRowsCall {
+    /// The residual streams, `[rows][hc][hidden]` f32, updated in place.
+    pub streams: *mut f32,
+    /// `key_proj · e`, `[rows][hc · hidden]` f32.
+    pub keys: *const f32,
+    /// `value_proj · e`, `[rows][hidden]` f32.
+    pub values: *const f32,
+    /// `norm_key`, `norm_query`, `norm_conv`, `[hc][hidden]` bf16 each.
+    pub wk: *const u16,
+    pub wq: *const u16,
+    pub wc: *const u16,
+    /// The conv's taps, `[hc · hidden][taps]` f32.
+    pub conv: *const f32,
+    /// The conv's history, `[hc · hidden][(taps − 1) · dilation]` f32, oldest first.
+    pub state: *mut f32,
+    /// The tables of the emitted exponential.
+    pub tables: *const u8,
+    /// `[rows][hc][2]` f32: `σ(g)` and `1 / rms(gv)` of each (row, stream).
+    pub gates: *mut f32,
+    /// The block's rows (`CallFrame::rows`).
+    pub rows: *const usize,
+}
+
+/// Qwen4's QSA indexer over a block of rows (`arch::x86::execution::qsa`): the one-row kernels on
+/// one [`QsaCall`] per row (`calls`, `[max_batch]`, the row's position in `positions[row]`), behind
+/// a prologue that picks the row's call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum QsaRows {
+    /// `(position: *const usize, positions: *mut usize)`: `positions[r] = position + r`, `rows` of
+    /// them.
+    Positions { rows: usize },
+    /// `(calls, task)`: [`QsaKernel::Query`] of (row, head); task = row · heads + head.
+    Query,
+    /// `(calls, rows: *const usize)`: [`QsaKernel::Key`] of every row in order.
+    Key,
+    /// `(calls, task)`: [`QsaKernel::Score`] of (row, slice); task = row · tasks + slice.
+    Score,
+    /// `(calls, task)`: [`QsaKernel::Select`] of the row; task = row (its call's `attention` a
+    /// row's own, unread).
+    Select,
+    /// `(position: *const usize, rows: *const usize, dense: *mut usize, sparse: *mut usize)`: the
+    /// block's attention by the block kernel (`dense = rows`, `sparse = 0`) when its last row
+    /// sees every position, else by the rows of [`QsaRowsAttention`] (`dense = 0`, `sparse =
+    /// rows`).
+    Mode,
+}
+
+/// The block's attention when a row of it sees only the selected positions: one task per (row, KV
+/// head), its query heads in turn on the decode's row kernel, over the cache (a row that sees every
+/// position) or over the row's selected K/V rows gathered into the participant's scratch (as the
+/// decode gathers them).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(missing_docs)] // the fields as the one-row kernels' (`qwen4.rs`, `qsa.rs`)
+pub struct QsaRowsAttention {
+    /// Query activations, `q_row` bf16 a row.
+    pub q: *const u16,
+    /// The cache, head-major, `kv_stride` bf16 per KV head.
+    pub keys: *const u16,
+    pub values: *const u16,
+    pub kv_stride: usize,
+    /// Output, `out_row` bf16 a row.
+    pub output: *mut u16,
+    /// The rows to run (0: the block kernel runs this block), written by [`QsaRows::Mode`].
+    pub rows: *const usize,
+    /// The block's first position.
+    pub position: *const usize,
+    /// Per row, the positions it sees (`[max_batch][selected]`), and `[count, count − 1]`
+    /// (`[max_batch][2]`; count 0: every position up to the row's).
+    pub index: *const u32,
+    pub count: *const usize,
+    pub scale: f32,
+    pub sink: f32,
+}
+
+/// The constants of [`QsaRowsAttention`]'s kernel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)] // the fields as the one-row kernels' (`qwen4.rs`, `qsa.rs`)
+pub struct QsaRowsAttentionSpec {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub q_row: usize,
+    pub q_head: usize,
+    pub out_row: usize,
+    /// Positions a row's selection holds at most (`selected_max`, the index's row stride).
+    pub selected: usize,
 }
