@@ -87,6 +87,42 @@ impl Builder {
             *distribution = Distribution::Cyclic;
         }
     }
+    pub fn columns_last(&mut self, columns: usize) {
+        assert!(columns > 0);
+        if let Some(Node {
+            operation: Operation::Kernel { distribution, .. },
+            ..
+        }) = self.nodes.last_mut()
+        {
+            *distribution = Distribution::Columns(columns);
+        }
+    }
+
+    /// The router still publishes one count per expert. A wave reads the
+    /// individual row counts, so the grid counts can share a scratch slot.
+    #[cfg(target_arch = "x86_64")]
+    pub fn reserve_route_counter(&mut self) -> usize {
+        let index = self.grids.len();
+        self.grids.push(TaskGrid {
+            rows_per_task: self.batch,
+            tasks_per_tile: 1,
+            last_block_only: false,
+        });
+        index
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn worker_tasks(
+        &mut self,
+        kernel: GeneratedKernel,
+        mut binding: TaskBinding,
+        workers: usize,
+        workers_m1: usize,
+    ) -> Result<(), ExecutionError> {
+        binding.tasks = workers;
+        self.push(kernel, binding, None, workers, workers_m1)
+    }
+
     /// Associate subsequent nodes with one model layer.
     pub fn begin_layer(&mut self, layer: usize) {
         self.layer = Some(layer);

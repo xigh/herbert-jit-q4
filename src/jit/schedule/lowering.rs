@@ -16,6 +16,104 @@ use crate::jit::execution::{
     self as ex, abi::TaskGrid, build::Builder, Argument, ExecutionError, TaskBinding,
 };
 
+#[derive(Clone, Copy)]
+enum ExpertSchedule {
+    Default,
+    // Prefill can reuse an expert's weight tile across several M tiles on
+    // the same core. Judge this by routed rows per expert, not prompt size.
+    Columns,
+    #[cfg(target_arch = "x86_64")]
+    Wave(usize),
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static EXPERT_SCHEDULE_OVERRIDE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn set_test_expert_schedule(mode: &'static str) {
+    EXPERT_SCHEDULE_OVERRIDE.set(Some(mode));
+}
+
+fn expert_schedule(enabled: bool) -> std::result::Result<ExpertSchedule, ExecutionError> {
+    if !enabled || !cfg!(target_arch = "x86_64") {
+        return Ok(ExpertSchedule::Default);
+    }
+    #[cfg(all(test, target_arch = "x86_64"))]
+    if let Some(mode) = EXPERT_SCHEDULE_OVERRIDE.get() {
+        return parse_expert_schedule(mode);
+    }
+    parse_expert_schedule(&std::env::var("HERBERT_JIT_MOE_PREFILL").unwrap_or_default())
+}
+
+fn parse_expert_schedule(mode: &str) -> std::result::Result<ExpertSchedule, ExecutionError> {
+    match mode {
+        "default" => Ok(ExpertSchedule::Default),
+        "columns" => Ok(ExpertSchedule::Columns),
+        #[cfg(target_arch = "x86_64")]
+        "wave-4" => Ok(ExpertSchedule::Wave(4)),
+        #[cfg(target_arch = "x86_64")]
+        "" | "wave-8" => Ok(ExpertSchedule::Wave(8)),
+        #[cfg(target_arch = "x86_64")]
+        "wave-16" => Ok(ExpertSchedule::Wave(16)),
+        mode => Err(ExecutionError(format!("unknown JIT MoE prefill schedule {mode}"))),
+    }
+}
+
+fn expert_grids(
+    builder: &mut Builder,
+    gemm: &crate::jit::compile::CompiledGemm,
+    calls: &[*mut ex::abi::Bf16Call],
+    counts: *mut u64,
+    label: &'static str,
+    team: (usize, usize),
+    schedule: ExpertSchedule,
+) -> std::result::Result<(), ExecutionError> {
+    #[cfg(target_arch = "x86_64")]
+    if let ExpertSchedule::Wave(width) = schedule {
+        let scratch = builder.reserve_route_counter();
+        for (wave, chunk) in calls.chunks(width).enumerate() {
+            let table = builder.keep_slice(&chunk.iter().map(|&call| call as u64).collect::<Vec<_>>());
+            builder.label(label);
+            builder.worker_tasks(
+                crate::jit::arch::x86::execution::bf16::expert_wave(gemm, chunk.len(), team.0)?,
+                binding(&[(table as u64, 0), (0, 1)], &[]),
+                team.0,
+                team.1,
+            )?;
+            for i in 0..chunk.len() {
+                // Both router implementations still publish the per-expert
+                // count. A wave uses row_count directly from each call.
+                unsafe { *counts.add(wave * width + i) = scratch as u64 };
+            }
+        }
+        return Ok(());
+    }
+    for (e, &call) in calls.iter().enumerate() {
+        builder.label(label);
+        builder.grid(
+            Native::bf16_tile_selector(gemm)?,
+            binding(&[(call as u64, 0), (0, 1)], &[]),
+            TaskGrid {
+                rows_per_task: gemm.tile().mr,
+                tasks_per_tile: gemm.n_tile_count(),
+                last_block_only: false,
+            },
+            team.0,
+            team.1,
+        )?;
+        if matches!(schedule, ExpertSchedule::Columns) {
+            builder.columns_last(gemm.n_tile_count());
+        }
+        let index = builder.last_grid().ok_or_else(||
+            ExecutionError("an expert GEMM node without a task grid".into())
+        )?;
+        unsafe { *counts.add(e) = index as u64 };
+    }
+    Ok(())
+}
+
 fn err(e: impl std::fmt::Display) -> ExecutionError {
     ExecutionError(e.to_string())
 }
@@ -2789,26 +2887,8 @@ impl Scheduler {
                 rule,
             };
             route_rows_nodes(builder, spec, route_call as u64, team_all)?;
-            let grid_index = |builder: &Builder| {
-                builder
-                    .last_grid()
-                    .ok_or_else(|| ExecutionError("an expert GEMM node without a task grid".into()))
-            };
-            for (e, &call) in gu_calls.iter().enumerate() {
-                builder.label("moe-gate-up");
-                builder.grid(
-                    Native::bf16_tile_selector(&gu_kernel)?,
-                    binding(&[(call as u64, 0), (0, 1)], &[]),
-                    TaskGrid {
-                        rows_per_task: gu_kernel.tile().mr,
-                        tasks_per_tile: gu_kernel.n_tile_count(),
-                        last_block_only: false,
-                    },
-                    team_all.0,
-                    team_all.1,
-                )?;
-                unsafe { *gu_grids.add(e) = grid_index(builder)? as u64 };
-            }
+            let expert_schedule = expert_schedule(qwen4_mlp.is_some())?;
+            expert_grids(builder, &gu_kernel, &gu_calls, gu_grids, "moe-gate-up", team_all, expert_schedule)?;
             // The activation of every gathered row: `silu(gate) · up`.
             builder.label("moe-activation");
             builder.grid(
@@ -2846,21 +2926,7 @@ impl Scheduler {
                 team_all.0,
                 team_all.1,
             )?;
-            for (e, &call) in dn_calls.iter().enumerate() {
-                builder.label("moe-down");
-                builder.grid(
-                    Native::bf16_tile_selector(&dn_kernel)?,
-                    binding(&[(call as u64, 0), (0, 1)], &[]),
-                    TaskGrid {
-                        rows_per_task: dn_kernel.tile().mr,
-                        tasks_per_tile: dn_kernel.n_tile_count(),
-                        last_block_only: false,
-                    },
-                    team_all.0,
-                    team_all.1,
-                )?;
-                unsafe { *dn_grids.add(e) = grid_index(builder)? as u64 };
-            }
+            expert_grids(builder, &dn_kernel, &dn_calls, dn_grids, "moe-down", team_all, expert_schedule)?;
             b.moe_pos.as_ptr()
         } else {
             // One row: the experts' weights are chosen at run time, the router writes the weight
@@ -4178,26 +4244,8 @@ impl Scheduler {
                 };
                 let team_all = (workers, if par_m1 { workers } else { 1 });
                 route_rows_nodes(builder, spec, route_call as u64, team_all)?;
-                let grid_index = |builder: &Builder| {
-                    builder.last_grid().ok_or_else(|| {
-                        ExecutionError("an expert GEMM node without a task grid".into())
-                    })
-                };
-                for (e, &call) in gu_calls.iter().enumerate() {
-                    builder.label("moe-gate-up");
-                    builder.grid(
-                        Native::bf16_tile_selector(&gu_kernel)?,
-                        binding(&[(call as u64, 0), (0, 1)], &[]),
-                        TaskGrid {
-                            rows_per_task: gu_kernel.tile().mr,
-                            tasks_per_tile: gu_kernel.n_tile_count(),
-                            last_block_only: false,
-                        },
-                        team_all.0,
-                        team_all.1,
-                    )?;
-                    unsafe { *gu_grids.add(e) = grid_index(builder)? as u64 };
-                }
+                let expert_schedule = expert_schedule(true)?;
+                expert_grids(builder, &gu_kernel, &gu_calls, gu_grids, "moe-gate-up", team_all, expert_schedule)?;
                 // The activation of every gathered row: `gelu(gate) · up`.
                 builder.label("moe-activation");
                 builder.grid(
@@ -4235,21 +4283,7 @@ impl Scheduler {
                     team_all.0,
                     team_all.1,
                 )?;
-                for (e, &call) in dn_calls.iter().enumerate() {
-                    builder.label("moe-down");
-                    builder.grid(
-                        Native::bf16_tile_selector(&dn_kernel)?,
-                        binding(&[(call as u64, 0), (0, 1)], &[]),
-                        TaskGrid {
-                            rows_per_task: dn_kernel.tile().mr,
-                            tasks_per_tile: dn_kernel.n_tile_count(),
-                            last_block_only: false,
-                        },
-                        team_all.0,
-                        team_all.1,
-                    )?;
-                    unsafe { *dn_grids.add(e) = grid_index(builder)? as u64 };
-                }
+                expert_grids(builder, &dn_kernel, &dn_calls, dn_grids, "moe-down", team_all, expert_schedule)?;
                 let combine = builder.keep(ex::abi::CombineRowsCall {
                     rows: down_rows.ptr,
                     pos: b.moe_pos.as_ptr(),

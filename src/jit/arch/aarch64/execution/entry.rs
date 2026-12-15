@@ -539,7 +539,7 @@ fn emit_entry(
                         a.ldr(X26, ctx_field(offset_of!(RunContext<'_, '_>, session)));
                         a.add(X26, X26, dispatch.ticket_offset() as i64);
                     }
-                    Distribution::Contiguous => {
+                    Distribution::Contiguous | Distribution::Columns(_) => {
                         // chunk = ceil(tasks / active), without addition overflow.
                         a.udiv(X11, X8, X10);
                         a.msub(X12, X11, X10, X8);

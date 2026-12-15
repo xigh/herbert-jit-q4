@@ -404,6 +404,22 @@ pub struct Recurrence {
 }
 
 impl Recurrence {
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn same_bits(&self, other: &Self) -> bool {
+        let same = |a: &[f32], b: &[f32]| {
+            a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits()))
+        };
+        self.is_filled == other.is_filled
+            && self.pos == other.pos
+            && self.logits == other.logits
+            && self.ngram == other.ngram
+            && same(&self.dn_conv, &other.dn_conv)
+            && same(&self.dn_recurrent, &other.dn_recurrent)
+            && same(&self.ple, &other.ple)
+            && same(&self.qsa, &other.qsa)
+            && same(&self.mtp_tail, &other.mtp_tail)
+    }
+
     /// Bytes held: the two DeltaNet states, Qwen4's PLE histories and QSA tails, and the logits.
     pub fn byte_size(&self) -> usize {
         4 * (self.dn_conv.len()
@@ -1437,6 +1453,14 @@ impl Runner {
                 }
             }
         }
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn clear_test_kv(&mut self) {
+        // Reset normally invalidates rows without zeroing them. A raw state
+        // comparison must start each arm with identical padding, including
+        // the unwritten compressed key of an incomplete QSA group.
+        self.kv.fill(0);
     }
 
     /// The bytes of the K/V of positions `0..n` (little endian, the order of

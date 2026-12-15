@@ -221,6 +221,14 @@ Added since 0.1.0, with what was run of each (the Mac Studio M3 Ultra is the onl
 
 A mixture of experts prefills its rows grouped by expert (each expert one GEMM over its own rows; `--moe-row-prefill` goes one row at a time). Gemma 4 26B-A4B on the Ryzen 9 9900X, 12 threads, `--q4`: 436 prompt tokens in 1.14 s instead of 20.9 s row by row, the same 54 greedy tokens (a lab measurement whose logs are not in `bench/`).
 
+On x86-64, grouped Qwen4 and Gemma4 prefill dispatches eight consecutive
+expert grids in one execution node per projection. Set
+`HERBERT_JIT_MOE_PREFILL=default` to restore one grid per expert.
+`wave-4` and `wave-16` select other group sizes. `columns` assigns whole
+expert weight column tiles to workers. These options use the same projections,
+router and reduction. The decode regime keeps its existing schedule.
+
+
 ## Quantization
 
 `--q4` quantizes the projections at load in groups of 32 weights with an f32 scale, activations in int8. The default grid is `Q4_0`'s (scale = signed max / −8, codes in [−8, 7], ggml's rule): at equal weights it gives llama.cpp's KL divergence (`bench/`). `--q4 --q4-grid7` keeps the older grid (scale = absmax / 7, codes in ±7), which has a higher KL; `--q4-grid8` is accepted and changes nothing.

@@ -43,6 +43,8 @@ pub enum Distribution {
     Contiguous,
     /// Strided task indices, useful for existing cyclic kernel schedules.
     Cyclic,
+    /// Keep a projection's complete column tiles on one worker (x86-64).
+    Columns(usize),
 }
 
 /// A synchronized point in a block. All participants pass every operation,

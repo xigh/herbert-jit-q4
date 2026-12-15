@@ -412,3 +412,67 @@ pub fn with_prefetch(
     a.db(inner).map_err(err)?;
     unsafe { GeneratedKernel::new(a.assemble(0).map_err(err)?) }
 }
+
+/// Process a consecutive group of expert grids between two generated barriers.
+/// Each task is one virtual worker; it takes the original contiguous range
+/// inside each expert and skips empty experts.
+pub(crate) fn expert_wave(
+    gemm: &CompiledGemm,
+    experts: usize,
+    workers: usize,
+) -> Result<GeneratedKernel, ExecutionError> {
+    let selector = tile_selector(gemm)?;
+    let mr = gemm.tile().mr as i32;
+    let columns = gemm.n_tile_count() as i32;
+    let mut a = CodeAssembler::new(64).map_err(err)?;
+    let mut dispatch = a.create_label();
+    let emit = |a: &mut CodeAssembler| -> Result<(), iced_x86::IcedError> {
+        let saved = [rbx, r12, r13, r14, r15];
+        for reg in saved { a.push(reg)?; }
+        a.mov(rbx, rdi)?;
+        a.mov(r12, rsi)?;
+        a.mov(r13, experts as u64)?;
+        let mut expert = a.create_label();
+        let mut next = a.create_label();
+        let mut tile = a.create_label();
+        a.set_label(&mut expert)?;
+        a.mov(rdi, qword_ptr(rbx))?;
+        a.mov(rax, qword_ptr(rdi + std::mem::offset_of!(Bf16Call, row_count) as i32))?;
+        a.mov(rax, qword_ptr(rax))?;
+        a.test(rax, rax)?;
+        a.je(next)?;
+        a.add(rax, mr - 1)?;
+        a.xor(edx, edx)?;
+        a.mov(rcx, mr as u64)?;
+        a.div(rcx)?;
+        a.imul_3(r15, rax, columns)?;
+        a.lea(rax, qword_ptr(r15 + (workers as i32 - 1)))?;
+        a.xor(edx, edx)?;
+        a.mov(rcx, workers as u64)?;
+        a.div(rcx)?;
+        a.mov(r14, r12)?;
+        a.imul_2(r14, rax)?;
+        a.add(rax, r14)?;
+        a.cmp(r15, rax)?;
+        a.cmova(r15, rax)?;
+        a.cmp(r14, r15)?;
+        a.jae(next)?;
+        a.set_label(&mut tile)?;
+        a.mov(rdi, qword_ptr(rbx))?;
+        a.mov(rsi, r14)?;
+        a.call(dispatch)?;
+        a.inc(r14)?;
+        a.cmp(r14, r15)?;
+        a.jb(tile)?;
+        a.set_label(&mut next)?;
+        a.add(rbx, 8)?;
+        a.dec(r13)?;
+        a.jne(expert)?;
+        for reg in saved.into_iter().rev() { a.pop(reg)?; }
+        a.ret()
+    };
+    emit(&mut a).map_err(err)?;
+    a.set_label(&mut dispatch).map_err(err)?;
+    a.db(&selector.bytes).map_err(err)?;
+    unsafe { GeneratedKernel::new(a.assemble(0).map_err(err)?) }
+}

@@ -492,7 +492,7 @@ fn emit_entry(
                         clamp(a);
                         session_addr(a, TICKET, dispatch.ticket_offset());
                     }
-                    Distribution::Contiguous => {
+                    Distribution::Contiguous | Distribution::Columns(_) => {
                         // chunk = ceil(tasks / active), without addition overflow.
                         a.divu(T4, T0, T3);
                         a.remu(T5, T0, T3);

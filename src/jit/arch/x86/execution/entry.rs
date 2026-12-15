@@ -478,7 +478,7 @@ fn emit_entry(
                 // that keeps its barrier (the barrier sets the ticket back to
                 // zero).
                 let knobs = crate::jit::knobs::knobs();
-                let mut grab = (knobs.x86_task_grain > 0 && keep_barrier).then(|| a.create_label());
+                let mut grab = (knobs.x86_task_grain > 0 && keep_barrier && !matches!(distribution, Distribution::Columns(_))).then(|| a.create_label());
                 if grab.is_some() {
                     // [rsp + 16] = active · grain; [rsp + 8] = the chunk, max(1, tasks / (active ·
                     // grain)), bounded.
@@ -546,6 +546,31 @@ fn emit_entry(
                             a.add(rax, r15)?;
                             a.cmp(rax, r8)?;
                             a.cmova(rax, r8)?;
+                            a.mov(qword_ptr(rsp), rax)?;
+                            a.mov(qword_ptr(rsp + 8), 1)?;
+                        }
+                        Distribution::Columns(columns) => {
+                            // Task indices are column-major, with r8 / columns row tiles.
+                            a.mov(r10, columns as u64)?;
+                            a.cmp(rcx, r10)?;
+                            a.cmova(rcx, r10)?;
+                            a.cmp(r12, rcx)?;
+                            a.jae(empty)?;
+                            a.mov(rax, r8)?;
+                            a.xor(edx, edx)?;
+                            a.div(r10)?;
+                            a.mov(r11, rax)?;
+                            a.mov(rax, r12)?;
+                            a.imul_2(rax, r10)?;
+                            a.xor(edx, edx)?;
+                            a.div(rcx)?;
+                            a.imul_2(rax, r11)?;
+                            a.mov(r15, rax)?;
+                            a.lea(rax, qword_ptr(r12 + 1))?;
+                            a.imul_2(rax, r10)?;
+                            a.xor(edx, edx)?;
+                            a.div(rcx)?;
+                            a.imul_2(rax, r11)?;
                             a.mov(qword_ptr(rsp), rax)?;
                             a.mov(qword_ptr(rsp + 8), 1)?;
                         }

@@ -2149,3 +2149,7 @@ pub fn argmax_bf16(logits: &[u16]) -> u32 {
     }
     best as u32
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "moe_prefill_schedules.rs"]
+mod moe_prefill_schedules;

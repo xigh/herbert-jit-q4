@@ -1166,6 +1166,8 @@ pub(crate) use deltanet::{
 pub use deltanet::{spmd_attn_chain_team, spmd_elem_team};
 
 pub(crate) mod lowering;
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) use lowering::set_test_expert_schedule;
 
 pub(crate) mod qwen4;
 
