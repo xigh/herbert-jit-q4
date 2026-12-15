@@ -51,6 +51,13 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
     slice(w.embed, &mut visit);
     slice(w.final_norm, &mut visit);
     slice(w.lm_head, &mut visit);
+    visit(w.lm_head_format as usize);
+    visit(usize::from(w.mixed_head.is_some()));
+    if let Some(head) = w.mixed_head {
+        slice(&head.q4.data_r16, &mut visit);
+        slice(&head.int8.data_r16, &mut visit);
+        slice(&head.token_to_packed, &mut visit);
+    }
     if let Some(p) = w.gemma.as_ref().and_then(|g| g.ple.as_ref()) {
         slice(p.table, &mut visit);
         slice(p.model_proj, &mut visit);
@@ -69,6 +76,7 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
     for l in w.layers {
         // Exhaustive pattern: a new weight field must extend this lifetime check.
         let LayerWeights {
+            projection_formats,
             input_norm,
             post_attn_norm,
             q_norm,
@@ -95,6 +103,14 @@ fn signature(w: &ModelWeights<'_>, mut visit: impl FnMut(usize)) -> Result<()> {
             lfm3,
             qwen4,
         } = l;
+        for format in projection_formats.iter().flatten() {
+            visit(*format as usize);
+        }
+        if let Mixer::GatedDeltaNet(delta) = mixer {
+            for format in delta.projection_formats.iter().flatten() {
+                visit(*format as usize);
+            }
+        }
         if let Some(q) = qwen4 {
             hyper(&q.attn, &mut visit);
             hyper(&q.mlp, &mut visit);
@@ -881,6 +897,24 @@ impl Runner {
         // Qwen4: the attention layers in order (their QSA tails).
         let mut attention_layer = 0usize;
         for (layer, l) in w.layers.iter().enumerate().take(image_end) {
+            builder.projection_formats.clear();
+            if let Some(formats) = l.projection_formats {
+                builder.projection_formats.extend(
+                    [l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down]
+                        .into_iter().zip(formats)
+                        .filter(|(weights, _)| !weights.is_empty())
+                        .map(|(weights, format)| (weights.as_ptr(), format)),
+                );
+            }
+            if let Mixer::GatedDeltaNet(delta) = &l.mixer {
+                if let Some(formats) = delta.projection_formats {
+                    builder.projection_formats.extend(
+                        [delta.in_proj_qkv, delta.in_proj_z, delta.out_proj]
+                            .into_iter().zip(formats)
+                            .map(|(weights, format)| (weights.as_ptr(), format)),
+                    );
+                }
+            }
             match &l.mixer {
                 // LFM2's short conv: `hidden` channels of conv state, no recurrent state.
                 Mixer::GatedDeltaNet(delta) if delta.short_conv => {
@@ -1067,6 +1101,13 @@ impl Runner {
                     }
                 }
             }
+            if image.is_none() && !self.layer_hidden.is_empty() {
+                let hidden = self.shape.hidden;
+                let output = &mut self.layer_hidden[layer * hidden..(layer + 1) * hidden];
+                self.sched
+                    .lower_layer_hidden(&mut builder, output)
+                    .map_err(error)?;
+            }
             // Qwen3-VL: after each of the first layers, the deepstack vectors of the image's rows
             // (`Scheduler::deepstack_mut`). An image block only: no text row carries one, and the
             // text programs stay as they were.
@@ -1077,6 +1118,9 @@ impl Runner {
             }
         }
         if let Some((logits, padded, argmax)) = rows_head {
+            if w.mixed_head.is_some() {
+                return Err(error("native mixed head does not support a multi-row MTP head"));
+            }
             let mixer = w
                 .hc_mixer
                 .as_ref()
@@ -1084,7 +1128,7 @@ impl Runner {
             self.sched
                 .lower_output_rows(
                     &mut builder,
-                    w.lm_head,
+                    (w.lm_head, w.lm_head_format),
                     logits,
                     padded,
                     self.vocab,
@@ -1098,7 +1142,8 @@ impl Runner {
                 .lower_output(
                     &mut builder,
                     w.final_norm,
-                    w.lm_head,
+                    (w.lm_head, w.lm_head_format),
+                    w.mixed_head,
                     &mut self.logits,
                     self.vocab,
                     &raw mut *self.generated_argmax,

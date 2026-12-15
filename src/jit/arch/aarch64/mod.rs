@@ -102,14 +102,32 @@ impl Target for Arm64 {
     /// kernel: bf16 weights on an Apple M with FEAT_BF16 (M2 and later), f16
     /// weights (`--f16`) on any.
     fn gemm_plan(shape: GemmShape, rows: usize) -> crate::jit::emit::GemmPlan {
-        // `--int8`: the shapes that take it run on the vector kernel of `gemm_int8.rs`, whatever
-        // the matrix engines.
         if crate::jit::int8::gemm(shape.n, shape.k) {
+            let format = crate::model::weight::PackedWeightFormat::quantized_for(shape.n, shape.k);
+            return Self::gemm_plan_for_format(shape, rows, format);
+        }
+        Self::gemm_plan_bf16(shape, rows)
+    }
+
+    fn gemm_plan_for_format(
+        shape: GemmShape,
+        rows: usize,
+        format: crate::model::weight::PackedWeightFormat,
+    ) -> crate::jit::emit::GemmPlan {
+        use crate::model::weight::PackedWeightFormat as Format;
+        if format.is_quantized() {
             let neon = crate::jit::emit::NeonOptions {
-                w_q4: crate::jit::int8::q4_for(shape.n),
+                w_int8: true,
+                w_q4: format.is_q4(),
+                int8_packed_bf16_scale: format == Format::Int8Compact,
+                q4_packed_bf16_scale: format.q4_compact(),
+                q4_packed_group: format.q4_group(),
+                q4_affine: format == Format::Q4Affine,
+                q4_super8: format == Format::Q4Super8,
+                q4_table: format == Format::Q4Table,
                 ..crate::jit::knobs::knobs().neon
             };
-            let most = if neon.w_q4 {
+            let most = if neon.w_q4 && neon.q4_packed_group == 32 && !neon.q4_affine && !neon.q4_super8 && !neon.q4_table {
                 gemm_q4::max_rows()
             } else {
                 gemm_int8::MAX_ROWS

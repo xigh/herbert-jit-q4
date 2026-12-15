@@ -33,13 +33,7 @@ pub fn tile_selector_band(
         shape.k.checked_mul(format.elem_bytes())
     };
     let b_column = if int8 {
-        Some(
-            crate::jit::int8::block_bytes_s16(
-                shape.k,
-                gemm.options().neon.w_q4,
-                gemm.options().neon.q4_s16,
-            ) / 16,
-        )
+        Some(crate::jit::int8::packed_block_bytes(shape.k, &gemm.options().neon) / 16)
     } else {
         shape.k_pairs().checked_mul(4)
     };

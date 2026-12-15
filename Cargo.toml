@@ -3,7 +3,7 @@ members = [".", "crates/a64", "crates/rv", "herbert-chat", "herbert-serve", "ben
 
 [package]
 name = "herbert-jit-q4"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Philippe Anel <philippe@dremml.com>"]
 license = "MIT"

@@ -530,9 +530,18 @@ fn weight_format() -> String {
     let n = crate::jit::knobs::knobs().neon;
     if n.w_int8 && n.w_q4 {
         format!(
-            "q4-grid{}{}",
+            "q4-grid{}{}{}{}",
             if n.q4_grid8 { 8 } else { 7 },
-            if n.q4_head_int8 { "-head-int8" } else { "" }
+            if n.q4_head_int8 { "-head-int8" } else { "" },
+            if n.q4_packed_bf16_scale { "-bf16-scales" } else { "" },
+            match n.q4_search {
+                0 => "",
+                1 => "-search-mse",
+                2 => "-search-w2",
+                4 => "-search-refit",
+                5 => "-search-refit2",
+                _ => "-search-sw",
+            }
         )
     } else if n.w_int8 {
         "int8".into()

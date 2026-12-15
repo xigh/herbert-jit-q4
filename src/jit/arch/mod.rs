@@ -92,6 +92,15 @@ pub fn gemm_tile(shape: GemmShape) -> TileShape {
 pub fn gemm_plan(shape: GemmShape, rows: usize) -> crate::jit::emit::GemmPlan {
     <Native as Target>::gemm_plan(shape, rows)
 }
+/// Select the GEMM plan from the format recorded when the projection was packed.
+pub(crate) fn gemm_plan_for_format(
+    shape: GemmShape,
+    rows: usize,
+    format: crate::model::weight::PackedWeightFormat,
+) -> crate::jit::emit::GemmPlan {
+    <Native as Target>::gemm_plan_for_format(shape, rows, format)
+}
+
 /// [`gemm_plan`] for bf16 weights whatever `--int8` and `--q4` say: the vision tower's projections,
 /// whose weights stay bf16.
 pub fn gemm_plan_bf16(shape: GemmShape, rows: usize) -> crate::jit::emit::GemmPlan {
@@ -163,6 +172,14 @@ pub(crate) trait Target {
             tile: Self::gemm_tile(shape),
             opts: Default::default(),
         }
+    }
+    /// The GEMM plan for the format stored with a projection.
+    fn gemm_plan_for_format(
+        shape: GemmShape,
+        rows: usize,
+        _format: crate::model::weight::PackedWeightFormat,
+    ) -> crate::jit::emit::GemmPlan {
+        Self::gemm_plan_bf16(shape, rows)
     }
     /// The GEMM plan of bf16 weights, whatever `--int8` and `--q4` say.
     fn gemm_plan_bf16(shape: GemmShape, rows: usize) -> crate::jit::emit::GemmPlan {

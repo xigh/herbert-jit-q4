@@ -1,7 +1,7 @@
 //! The int8 quantizer and GEMM kernel against a scalar reference (`jit/int8.rs`).
 use crate::jit::emit::{AFormat, KernelOptions, MicroKernelSpec, NeonOptions};
 use crate::jit::execution::abi::PackCall;
-use crate::jit::int8::{self, a_row_bytes, GROUP};
+use crate::jit::int8::{self, GROUP, a_row_bytes};
 
 fn rng(seed: &mut u64) -> f32 {
     *seed = seed
@@ -76,6 +76,134 @@ fn quantizer_matches_reference() {
                     row[g * 32 + i] as i8,
                     codes[i],
                     "row {r} group {g} value {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn d2_affine_gemm_matches_packed_reference() {
+    affine_gemm_reference(96, false);
+}
+
+#[test]
+fn d3_super8_gemm_matches_packed_reference() {
+    for k in [32, 256, 288, 544] {
+        affine_gemm_reference(k, true);
+    }
+}
+
+fn affine_gemm_reference(k: usize, super8: bool) {
+    use crate::jit::q4_layout::{D2_GROUP_BYTES, pack_affine, pack_super8, super8_block_bytes};
+
+    let n = 19usize;
+    let mut seed = 41;
+    let weights: Vec<_> = (0..n * k).map(|_| bf16(rng(&mut seed) - 0.3)).collect();
+    let (packed, pitch) = if super8 {
+        (pack_super8(&weights, k, 3, None), super8_block_bytes(k))
+    } else {
+        let mut packed = pack_affine(&weights, k, 3, None);
+        packed[256..258].copy_from_slice(&0u16.to_le_bytes());
+        packed[288..290].copy_from_slice(&half::f16::from_f32(-0.75).to_bits().to_le_bytes());
+        (packed, k / GROUP * D2_GROUP_BYTES)
+    };
+    let padded_n = n.div_ceil(16) * 16;
+    for mr in 1..=2 {
+        let mut activations = vec![0u8; mr * a_row_bytes(k)];
+        for row in activations.chunks_exact_mut(a_row_bytes(k)) {
+            for code in &mut row[..k] {
+                *code = (127.0 * rng(&mut seed)).round_ties_even() as i8 as u8;
+            }
+            for (g, scale) in row[k..].chunks_exact_mut(4).enumerate() {
+                scale.copy_from_slice(&(0.005f32 * (g + 1) as f32).to_le_bytes());
+            }
+        }
+        let mut output = vec![0f32; mr * padded_n];
+        for block in 0..n.div_ceil(16) {
+            let spec = MicroKernelSpec {
+                mr,
+                nr: 16,
+                k_pairs: k / 2,
+                k_odd: false,
+                lda_bytes: a_row_bytes(k),
+                a_fmt: AFormat::Bf16,
+                ldc_bytes: padded_n * 4,
+                n_tail: (n - block * 16).min(16),
+                out_bf16: false,
+                opts: KernelOptions {
+                    neon: NeonOptions {
+                        w_int8: true,
+                        w_q4: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                k_dynamic: false,
+            };
+            let emitted = if super8 {
+                super::gemm_q4::emit_super8(&spec)
+            } else {
+                super::gemm_q4::emit_affine(&spec)
+            };
+            let page = exec(&emitted.unwrap());
+            let run: unsafe extern "C" fn(*const u8, *const u8, *mut f32) =
+                unsafe { std::mem::transmute(page.as_ptr()) };
+            unsafe {
+                run(
+                    activations.as_ptr(),
+                    packed.as_ptr().add(block * pitch),
+                    output.as_mut_ptr().add(block * 16),
+                );
+            }
+        }
+        for i in 0..mr {
+            let row = &activations[i * a_row_bytes(k)..][..a_row_bytes(k)];
+            for j in 0..n {
+                let lane = j % 16;
+                let mut expected = 0.0f64;
+                for g in 0..k / GROUP {
+                    let row_base = j / 16 * pitch;
+                    let fp16 = |at| {
+                        f64::from(
+                            half::f16::from_bits(u16::from_le_bytes([packed[at], packed[at + 1]]))
+                                .to_f32(),
+                        )
+                    };
+                    let (base, d, m) = if super8 && g / 8 < k / 256 {
+                        let block = row_base + g / 8 * 2368;
+                        let base = block + g % 8 * 288;
+                        let d =
+                            fp16(block + 2304 + lane * 2) * f64::from(packed[base + 256 + lane]);
+                        let m =
+                            -fp16(block + 2336 + lane * 2) * f64::from(packed[base + 272 + lane]);
+                        (base, d, m)
+                    } else {
+                        let base = if super8 {
+                            row_base + k / 256 * 2368 + g % 8 * D2_GROUP_BYTES
+                        } else {
+                            row_base + g * D2_GROUP_BYTES
+                        };
+                        (
+                            base,
+                            fp16(base + 256 + lane * 2),
+                            fp16(base + 288 + lane * 2),
+                        )
+                    };
+                    let sa = f64::from(f32::from_le_bytes(
+                        row[k + 4 * g..][..4].try_into().unwrap(),
+                    ));
+                    for t in 0..GROUP {
+                        let byte = packed[base + (t / 8) * 64 + lane * 4 + t % 4];
+                        let u = (byte >> (4 * (t / 4 % 2)) & 15) ^ 8;
+                        let a = row[g * GROUP + t] as i8;
+                        expected += sa * f64::from(a) * (d * f64::from(u) + m);
+                    }
+                }
+                let actual = f64::from(output[i * padded_n + j]);
+                assert!(
+                    (actual - expected).abs() <= 2e-5 * (1.0 + expected.abs()),
+                    "row {i}, column {j}: {actual} vs {expected}"
                 );
             }
         }
@@ -431,5 +559,23 @@ fn q4_rows_speed() {
             "{label}: {:.1} GMAC/s",
             (rows * n * k * reps) as f64 / best.as_secs_f64() / 1e9
         );
+    }
+}
+
+/// Compare emitted two-row kernels on a shared INT8 g32 activation buffer.
+#[test]
+#[ignore = "a speed measurement, run by hand"]
+fn q4_weight_group_speed() {
+    crate::jit::q4_group_bench::run(&[1, 2], &[32, 16, 64], false, |spec, group| match group {
+        16 => super::gemm_q4::emit2_g16(spec),
+        64 => super::gemm_q4::emit2_g64(spec),
+        _ => super::gemm_q4::emit2(spec),
+    });
+}
+
+#[test]
+fn d4_table_neon_gemm_matches_packed_reference() {
+    for mr in [1, 2] {
+        crate::jit::q4_layout::table_gemm_oracle(mr, 19, super::gemm_q4::emit);
     }
 }

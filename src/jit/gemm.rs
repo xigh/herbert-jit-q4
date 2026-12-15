@@ -98,3 +98,41 @@ fn dump_plan(shape: GemmShape, tile: TileShape, built: Option<&CompiledGemm>) {
         ),
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn mixed_head_gemm_cache_distinguishes_same_shape_packs() {
+    use crate::model::weight::PackedWeightFormat as Format;
+
+    if !crate::jit::arch::x86::gemm_int8::zmm()
+        || !crate::core::isa::feature("f16c")
+    {
+        return;
+    }
+    let shape = GemmShape { k: 256, n: 64 };
+    let formats = [
+        Format::Q4Compact,
+        Format::Q4Table,
+        Format::Q4AffineBf16,
+        Format::Q4Super8,
+        Format::Int8Compact,
+    ];
+    let mut plans = Vec::new();
+    for format in formats {
+        let plan = crate::jit::arch::gemm_plan_for_format(shape, 1, format);
+        let kernel = get_or_compile(shape, plan.tile, plan.opts, true, AFormat::Bf16)
+            .unwrap()
+            .expect("supported format for this AVX-512 shape");
+        let hit = get_or_compile(shape, plan.tile, plan.opts, true, AFormat::Bf16)
+            .unwrap()
+            .expect("cached kernel");
+        assert!(Arc::ptr_eq(&kernel, &hit), "cache miss for {format:?}");
+        for (prior, previous) in &plans {
+            assert!(
+                !Arc::ptr_eq(&kernel, previous),
+                "{format:?} reuses the plan for {prior:?} at the same K/N"
+            );
+        }
+        plans.push((format, kernel));
+    }
+}

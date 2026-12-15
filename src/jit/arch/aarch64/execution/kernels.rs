@@ -9,6 +9,53 @@ fn assemble(a: Asm) -> Result<GeneratedKernel, ExecutionError> {
     unsafe { GeneratedKernel::new(bytes) }
 }
 
+/// Restore vocabulary order from concatenated Q4 and INT8 logits.
+pub(crate) fn mixed_head_gather(rows: usize) -> Result<GeneratedKernel, ExecutionError> {
+    if rows == 0 || !rows.is_multiple_of(16) {
+        return Err(ExecutionError(
+            "invalid native mixed-head logit gather width".into(),
+        ));
+    }
+    let mut a = Asm::new();
+    let top = a.label();
+    a.mov_imm(X9, rows as u64);
+    a.bind(top);
+    a.ldr(W10, post(X1, 4));
+    a.ldrh(W11, idx_scaled(X0, X10));
+    a.strh(W11, post(X2, 2));
+    a.subs(X9, X9, 1);
+    a.bne(top);
+    a.ret();
+    assemble(a)
+}
+
+#[cfg(test)]
+mod mixed_head_tests {
+    use super::*;
+
+    #[test]
+    fn native_mixed_head_gather_restores_bf16_token_order() {
+        assert!(mixed_head_gather(0).is_err());
+        assert!(mixed_head_gather(17).is_err());
+        let count = 256;
+        let source: Vec<u16> = (0..count).map(|i| (i * 1703 + 0x7f80) as u16).collect();
+        let map: Vec<_> = (0..count).map(|i| ((i * 13 + 255) % count) as u32).collect();
+        let kernel = mixed_head_gather(count).unwrap();
+        let page = crate::jit::arch::map_exec(kernel.bytes.len(), |mem| {
+            mem.copy_from_slice(&kernel.bytes)
+        })
+        .unwrap();
+        let run: unsafe extern "C" fn(*const u16, *const u32, *mut u16) =
+            unsafe { std::mem::transmute(page.as_ptr()) };
+        let mut output = vec![0xf00d; count + 2];
+        unsafe { run(source.as_ptr(), map.as_ptr(), output.as_mut_ptr().add(1)) };
+        assert_eq!((output[0], output[count + 1]), (0xf00d, 0xf00d));
+        for (&got, &index) in output[1..=count].iter().zip(&map) {
+            assert_eq!(got, source[index as usize]);
+        }
+    }
+}
+
 /// Emit a copy of `bytes` from `[source + source_offset]` to
 /// `[destination + destination_offset]`, both known at assembly, unrolled in
 /// 32-byte `ldp`/`stp` of `q` registers, then the tail by the widest access

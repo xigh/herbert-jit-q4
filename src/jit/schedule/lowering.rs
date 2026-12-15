@@ -257,6 +257,36 @@ pub(super) enum Pack {
     Already(Buffer),
 }
 
+fn stored_format(
+    builder: &Builder,
+    weights: &[u16],
+) -> Option<crate::model::weight::PackedWeightFormat> {
+    builder.projection_formats.iter().find_map(|&(address, format)| {
+        (address == weights.as_ptr()).then_some(format)
+    })
+}
+
+fn projection_quantized(builder: &Builder, weights: &[u16], n: usize, k: usize) -> bool {
+    stored_format(builder, weights).map_or_else(
+        || crate::jit::int8::gemm(n, k),
+        |format| format.is_quantized(),
+    )
+}
+
+fn projection_plan(builder: &Builder, weights: &[u16], shape: GemmShape) -> crate::jit::emit::GemmPlan {
+    stored_format(builder, weights).map_or_else(
+        || crate::jit::arch::gemm_plan(shape, builder.batch),
+        |format| crate::jit::arch::gemm_plan_for_format(shape, builder.batch, format),
+    )
+}
+
+fn projection_words(builder: &Builder, weights: &[u16], shape: GemmShape) -> usize {
+    stored_format(builder, weights).map_or_else(
+        || crate::jit::int8::weight_len(shape.n, shape.k),
+        |format| format.words(shape.n, shape.k),
+    )
+}
+
 /// The activations the projections of `x` read: `x` itself, or the packed
 /// buffer after a packing node when the target's plan runs this regime on its
 /// matrix engine.
@@ -265,11 +295,12 @@ fn packed_input(
     x: Buffer,
     k: usize,
     first_n: usize,
+    first_weights: &[u16],
     pack: Pack,
     workers: usize,
     par_m1: bool,
 ) -> std::result::Result<*const u8, ExecutionError> {
-    let plan = crate::jit::arch::gemm_plan(GemmShape { k, n: first_n }, builder.batch);
+    let plan = projection_plan(builder, first_weights, GemmShape { k, n: first_n });
     if !plan.opts.matrix {
         return Ok(x.ptr.cast());
     }
@@ -400,7 +431,7 @@ pub(super) fn projections(
     // int8 `q`, `k`, `v`) runs as two groups: the int8 activations and the matrix engine's packed
     // ones share one buffer, and a fused node one tile height. The int8 group first, then the bf16
     // one packs the buffer again.
-    let int8 = |o: &&Projection<'_>| crate::jit::int8::gemm(o.n, k);
+    let int8 = |o: &&Projection<'_>| projection_quantized(builder, o.weights, o.n, k);
     if outputs.iter().any(|o| int8(&o)) && !outputs.iter().all(|o| int8(&o)) {
         let (quantized, plain): (Vec<Projection<'_>>, Vec<Projection<'_>>) =
             outputs.iter().partition(int8);
@@ -410,8 +441,8 @@ pub(super) fn projections(
         projections(builder, x, &quantized, k, workers, par_m1, pack)?;
         return projections(builder, x, &plain, k, workers, par_m1, Pack::Into(buffer));
     }
-    let activations = packed_input(builder, x, k, outputs[0].n, pack, workers, par_m1)?;
-    let quantized = if outputs.iter().any(|o| crate::jit::int8::gemm(o.n, k)) {
+    let activations = packed_input(builder, x, k, outputs[0].n, outputs[0].weights, pack, workers, par_m1)?;
+    let quantized = if outputs.iter().any(|o| projection_quantized(builder, o.weights, o.n, k)) {
         Some(quantized_input(builder, x, k, pack, workers, par_m1)?)
     } else {
         if matches!(pack, Pack::Into(_)) {
@@ -426,8 +457,13 @@ pub(super) fn projections(
         && builder.batch == 1
         && outputs.len() > 1
         && outputs.len() <= 16;
+    let compatible_tiles = builder.projection_formats.is_empty() || {
+        let mr = projection_plan(builder, outputs[0].weights, GemmShape { k, n: outputs[0].n }).tile.mr;
+        outputs.iter().all(|o| projection_plan(builder, o.weights, GemmShape { k, n: o.n }).tile.mr == mr)
+    };
     let fuse = (cfg!(target_arch = "aarch64")
         && crate::jit::knobs::knobs().fuse_projections
+        && compatible_tiles
         && outputs.len() > 1)
         || x86_fuse;
     let mut parts: Vec<(
@@ -438,13 +474,13 @@ pub(super) fn projections(
         output.output.check(builder.batch, output.n)?;
         let shape = GemmShape { k, n: output.n };
         shape.check().map_err(err)?;
-        if output.weights.len() < crate::jit::int8::weight_len(shape.n, shape.k) {
+        if output.weights.len() < projection_words(builder, output.weights, shape) {
             return Err(ExecutionError(
                 "mounted R16 weight geometry mismatch".into(),
             ));
         }
         // The bf16 GEMM of this shape: compiled once per shape, cached.
-        let plan = crate::jit::arch::gemm_plan(shape, builder.batch);
+        let plan = projection_plan(builder, output.weights, shape);
         let kernel = crate::jit::gemm::get_or_compile(
             shape,
             plan.tile,
@@ -455,7 +491,7 @@ pub(super) fn projections(
         .map_err(err)?
         .ok_or_else(|| ExecutionError("mounted bf16 kernel refused".into()))?;
         let call = ex::abi::Bf16Call {
-            activations: if crate::jit::int8::gemm(output.n, k) {
+            activations: if projection_quantized(builder, output.weights, output.n, k) {
                 quantized.unwrap_or(activations)
             } else {
                 activations
@@ -640,8 +676,8 @@ pub(super) fn projections_f32(
     pack: Pack,
 ) -> std::result::Result<(), ExecutionError> {
     x.check(builder.batch, k)?;
-    let activations = packed_input(builder, x, k, outputs[0].n, pack, workers, par_m1)?;
-    let quantized = if outputs.iter().any(|o| crate::jit::int8::gemm(o.n, k)) {
+    let activations = packed_input(builder, x, k, outputs[0].n, outputs[0].weights, pack, workers, par_m1)?;
+    let quantized = if outputs.iter().any(|o| projection_quantized(builder, o.weights, o.n, k)) {
         Some(quantized_input(builder, x, k, pack, workers, par_m1)?)
     } else {
         if matches!(pack, Pack::Into(_)) {
@@ -662,7 +698,7 @@ pub(super) fn projections_f32(
             let mrs: Vec<usize> = outputs
                 .iter()
                 .map(|o| {
-                    crate::jit::arch::gemm_plan(GemmShape { k, n: o.n }, builder.batch)
+                    projection_plan(builder, o.weights, GemmShape { k, n: o.n })
                         .tile
                         .mr
                 })
@@ -672,8 +708,13 @@ pub(super) fn projections_f32(
     if !x86_fuse {
         builder.prefetch_next = None;
     }
+    let compatible_tiles = builder.projection_formats.is_empty() || {
+        let mr = projection_plan(builder, outputs[0].weights, GemmShape { k, n: outputs[0].n }).tile.mr;
+        outputs.iter().all(|o| projection_plan(builder, o.weights, GemmShape { k, n: o.n }).tile.mr == mr)
+    };
     let fuse = (cfg!(target_arch = "aarch64")
         && crate::jit::knobs::knobs().fuse_projections
+        && compatible_tiles
         && outputs.len() > 1)
         || x86_fuse;
     let mut parts: Vec<(
@@ -684,20 +725,20 @@ pub(super) fn projections_f32(
     // x86-64: the bf16 parts first (one long task each, `inject`), the int8 ones after.
     let mut order: Vec<usize> = (0..outputs.len()).collect();
     if x86_fuse {
-        order.sort_by_key(|&i| crate::jit::int8::gemm(outputs[i].n, k));
+        order.sort_by_key(|&i| projection_quantized(builder, outputs[i].weights, outputs[i].n, k));
     }
     for index in order {
         let output = &outputs[index];
         output.output.check(builder.batch, output.n)?;
         let shape = GemmShape { k, n: output.n };
         shape.check().map_err(err)?;
-        if output.weights.len() < crate::jit::int8::weight_len(shape.n, shape.k) {
+        if output.weights.len() < projection_words(builder, output.weights, shape) {
             return Err(ExecutionError(
                 "mounted R16 f32 weight geometry mismatch".into(),
             ));
         }
         // Same GEMM, f32 output: the GatedDeltaNet mixer keeps its projections in f32.
-        let plan = crate::jit::arch::gemm_plan(shape, builder.batch);
+        let plan = projection_plan(builder, output.weights, shape);
         let kernel = crate::jit::gemm::get_or_compile(
             shape,
             plan.tile,
@@ -708,7 +749,7 @@ pub(super) fn projections_f32(
         .map_err(err)?
         .ok_or_else(|| ExecutionError("mounted bf16-to-f32 kernel refused".into()))?;
         let call = ex::abi::Bf16Call {
-            activations: if crate::jit::int8::gemm(output.n, k) {
+            activations: if projection_quantized(builder, output.weights, output.n, k) {
                 quantized.unwrap_or(activations)
             } else {
                 activations
@@ -3134,13 +3175,43 @@ impl Scheduler {
 }
 
 impl Scheduler {
+    /// Snapshot the final live row before the next layer overwrites the residual buffer.
+    pub(crate) fn lower_layer_hidden(
+        &mut self,
+        builder: &mut Builder,
+        output: &mut [u16],
+    ) -> std::result::Result<(), ExecutionError> {
+        let hidden = self.shape.hidden;
+        let zero = builder.keep(0u32);
+        builder.final_only(true);
+        let rows = &raw const builder.frame.rows;
+        let last = offset(builder, rows, hidden * 2, 1)?;
+        // The embedding kernel copies one row from a BF16 table. Token zero selects the row
+        // whose address is formed by adding the final live row offset to the residual base.
+        let mut args = binding(
+            &[
+                (zero as u64, 0),
+                (self.buffers.x.as_ptr() as u64, 0),
+                (output.as_mut_ptr() as u64, 0),
+                (hidden as u64, 0),
+            ],
+            &[],
+        );
+        args.argument_bases[1] = last;
+        builder.label("layer-hidden");
+        builder.once(Native::embedding()?, args)?;
+        builder.final_only(false);
+        Ok(())
+    }
+
     /// Final-row norm, language projection, configured logit transforms and
     /// deterministic argmax. These nodes execute only on the last token block.
     pub(crate) fn lower_output(
         &mut self,
         builder: &mut Builder,
         norm_weight: &[u16],
-        head: &[u16],
+        (head, format): (&[u16], crate::model::weight::PackedWeightFormat),
+        mixed: Option<&crate::model::weight::MixedHeadR16>,
         logits: &mut [u16],
         true_vocab: usize,
         argmax: *mut u32,
@@ -3192,27 +3263,24 @@ impl Scheduler {
         }
         let b = &mut self.buffers;
         {
-            let shape = GemmShape {
-                k: hidden,
-                n: vocab,
-            };
-            shape.check().map_err(err)?;
-            if head.len() < crate::jit::int8::weight_len(shape.n, shape.k) {
-                return Err(ExecutionError("mounted R16 language head mismatch".into()));
+            let mut pieces = vec![(head, format, vocab, logits.as_mut_ptr())];
+            let mut packed_logits = None;
+            if let Some(mixed) = mixed {
+                if mixed.q4.n + mixed.int8.n != vocab || mixed.token_to_packed.len() != vocab
+                    || mixed.q4.k != hidden || mixed.int8.k != hidden || vocab != true_vocab
+                {
+                    return Err(ExecutionError("mounted mixed language head geometry mismatch".into()));
+                }
+                // One BF16 guard word makes the final 32-bit gather load valid.
+                let scratch = builder.keep_slice(&vec![0u64; (vocab + 1).div_ceil(4)]).cast::<u16>();
+                packed_logits = Some(scratch);
+                pieces = vec![
+                    (&mixed.q4.data_r16, mixed.q4.format, mixed.q4.n, scratch),
+                    (&mixed.int8.data_r16, mixed.int8.format, mixed.int8.n, unsafe { scratch.add(mixed.q4.n) }),
+                ];
             }
-            // One row: the vector plan of the target.
-            let plan = crate::jit::arch::gemm_plan(shape, 1);
-            let kernel = crate::jit::gemm::get_or_compile(
-                shape,
-                plan.tile,
-                plan.opts,
-                true,
-                crate::jit::emit::AFormat::Bf16,
-            )
-            .map_err(err)?
-            .ok_or_else(|| ExecutionError("mounted language kernel refused".into()))?;
             // `--int8`: the one row of the head is quantized first (into the packing buffer).
-            let head_activations: *const u8 = if crate::jit::int8::gemm(vocab, hidden) {
+            let head_activations: *const u8 = if mixed.is_some() || format.is_quantized() {
                 let packed = Buffer::of(&mut b.packed);
                 if crate::jit::int8::a_bytes(1, hidden) > packed.len * 2 {
                     return Err(ExecutionError(
@@ -3241,25 +3309,64 @@ impl Scheduler {
             } else {
                 b.x_norm.as_ptr().cast()
             };
-            let call = builder.keep(ex::abi::Bf16Call {
-                activations: head_activations,
-                weights: head.as_ptr(),
-                output: logits.as_mut_ptr().cast(),
-                rows: 1,
-                row_count: std::ptr::null(),
-            });
-            builder.label("language-head-bf16");
-            builder.grid(
-                Native::bf16_tile_selector(&kernel)?,
-                binding(&[(call as u64, 0), (0, 1)], &[]),
-                TaskGrid {
-                    rows_per_task: builder.batch,
-                    tasks_per_tile: kernel.total_items(1),
-                    last_block_only: true,
-                },
-                workers,
-                workers,
-            )?;
+            for (weights, format, n, destination) in pieces {
+                let shape = GemmShape { k: hidden, n };
+                shape.check().map_err(err)?;
+                if weights.len() != format.words(shape.n, shape.k) {
+                    return Err(ExecutionError("mounted R16 language head mismatch".into()));
+                }
+                let plan = crate::jit::arch::gemm_plan_for_format(shape, 1, format);
+                let kernel = crate::jit::gemm::get_or_compile(
+                    shape, plan.tile, plan.opts, true, crate::jit::emit::AFormat::Bf16,
+                ).map_err(err)?.ok_or_else(|| ExecutionError("mounted language kernel refused".into()))?;
+                let call = builder.keep(ex::abi::Bf16Call {
+                    activations: head_activations,
+                    weights: weights.as_ptr(),
+                    output: destination.cast(),
+                    rows: 1,
+                    row_count: std::ptr::null(),
+                });
+                builder.label("language-head-bf16");
+                builder.grid(
+                    Native::bf16_tile_selector(&kernel)?,
+                    binding(&[(call as u64, 0), (0, 1)], &[]),
+                    TaskGrid {
+                        rows_per_task: builder.batch,
+                        tasks_per_tile: kernel.total_items(1),
+                        last_block_only: true,
+                    },
+                    workers,
+                    workers,
+                )?;
+            }
+            if let Some((src, mixed)) = packed_logits.zip(mixed) {
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                return Err(ExecutionError("mixed head gather requires x86-64 or AArch64".into()));
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
+                    let chunk = if true_vocab.is_multiple_of(256) { 256 } else { 16 };
+                    #[cfg(target_arch = "x86_64")]
+                    let gather = crate::jit::arch::x86::execution::kernels::mixed_head_gather(chunk)?;
+                    #[cfg(target_arch = "aarch64")]
+                    let gather = crate::jit::arch::aarch64::execution::kernels::mixed_head_gather(chunk)?;
+                    builder.label("language-head-gather");
+                    builder.grid(
+                        gather,
+                        binding(&[
+                            (src as u64, 0),
+                            (mixed.token_to_packed.as_ptr() as u64, chunk * size_of::<u32>()),
+                            (logits.as_mut_ptr() as u64, chunk * size_of::<u16>()),
+                        ], &[]),
+                        TaskGrid {
+                            rows_per_task: builder.batch,
+                            tasks_per_tile: true_vocab / chunk,
+                            last_block_only: true,
+                        },
+                        workers,
+                        workers,
+                    )?;
+                }
+            }
         }
         // Gemma 4: the logits are soft-capped, `cap · tanh(logit / cap)`, in slices over the team.
         if let Some(cap) = self.shape.gemma.map(|g| g.softcap).filter(|&c| c > 0.0) {
@@ -3341,7 +3448,7 @@ impl Scheduler {
     pub(crate) fn lower_output_rows(
         &mut self,
         builder: &mut Builder,
-        head: &[u16],
+        (head, format): (&[u16], crate::model::weight::PackedWeightFormat),
         logits: *mut u16,
         padded: usize,
         true_vocab: usize,
@@ -3364,10 +3471,10 @@ impl Scheduler {
             n: padded,
         };
         shape.check().map_err(err)?;
-        if head.len() < crate::jit::int8::weight_len(shape.n, shape.k) {
+        if head.len() != format.words(shape.n, shape.k) {
             return Err(ExecutionError("mounted R16 language head mismatch".into()));
         }
-        let plan = crate::jit::arch::gemm_plan(shape, rows);
+        let plan = crate::jit::arch::gemm_plan_for_format(shape, rows, format);
         if plan.opts.matrix {
             return Err(ExecutionError(
                 "the verification's head has no matrix-engine plan".into(),
@@ -3383,7 +3490,7 @@ impl Scheduler {
         .map_err(err)?
         .ok_or_else(|| ExecutionError("mounted language kernel refused".into()))?;
         let b = &mut self.buffers;
-        let activations: *const u8 = if crate::jit::int8::gemm(padded, hidden) {
+        let activations: *const u8 = if format.is_quantized() {
             let packed = Buffer::of(&mut b.packed);
             if crate::jit::int8::a_bytes(rows, hidden) > packed.len * 2 {
                 return Err(ExecutionError(

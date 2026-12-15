@@ -57,6 +57,9 @@ fn one_layer<'a>(
     pack: Option<&'a DeltaPacks>,
 ) -> LayerWeights<'a> {
     const EMPTY: &[u16] = &[];
+    use crate::model::weight::PackedWeightFormat;
+    let dense = matches!(model.config.model_type.as_str(), "qwen3_5" | "qwen3_5_text")
+        && model.config.qwen_moe.is_none();
     {
         {
             let mlp = &layer.mlp;
@@ -64,6 +67,9 @@ fn one_layer<'a>(
                 (LayerBlock::GatedDeltaNet(dn), Some(p)) => (
                     None,
                     Mixer::GatedDeltaNet(DeltaWeights {
+                        projection_formats: dense.then_some([
+                            dn.in_proj_qkv.format, dn.in_proj_z.format, dn.out_proj.format,
+                        ]),
                         in_proj_qkv: &dn.in_proj_qkv.data_r16,
                         in_proj_z: &dn.in_proj_z.data_r16,
                         in_proj_a: &p.in_proj_a.data_r16,
@@ -92,6 +98,12 @@ fn one_layer<'a>(
                 }
             };
             LayerWeights {
+                projection_formats: dense.then(|| {
+                    let [q, k, v, o] = attn.map_or([PackedWeightFormat::Bf16; 4], |a| {
+                        [a.q_proj.format, a.k_proj.format, a.v_proj.format, a.o_proj.format]
+                    });
+                    [q, k, v, o, mlp.gate_proj.format, mlp.up_proj.format, mlp.down_proj.format]
+                }),
                 input_norm: &layer.input_layernorm,
                 post_attn_norm: &layer.post_attention_layernorm,
                 q_norm: attn.map(|a| &a.q_norm[..]).unwrap_or(EMPTY),

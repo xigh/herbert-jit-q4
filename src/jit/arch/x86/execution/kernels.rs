@@ -253,3 +253,64 @@ pub fn embedding() -> Result<GeneratedKernel, ExecutionError> {
     emit(&mut a).map_err(|e| ExecutionError(e.to_string()))?;
     assemble(&mut a)
 }
+
+/// Restore canonical BF16 vocabulary order from two contiguous packed logit runs.
+///
+/// Takes a padded source with one readable BF16 guard word, a slice of u32
+/// offsets into that source, and a disjoint destination of `rows` BF16 values.
+#[allow(dead_code)]
+pub(crate) fn mixed_head_gather(rows: usize) -> Result<GeneratedKernel, ExecutionError> {
+    if rows == 0 || !rows.is_multiple_of(16) || rows / 16 > i32::MAX as usize {
+        return Err(ExecutionError(
+            "invalid native mixed-head logit gather width".into(),
+        ));
+    }
+    let build = || -> Result<CodeAssembler, iced_x86::IcedError> {
+        let mut a = CodeAssembler::new(64)?;
+        a.mov(ecx, (rows / 16) as u32)?;
+        let mut top = a.create_label();
+        a.set_label(&mut top)?;
+        a.vmovdqu32(zmm1, zmmword_ptr(rsi))?;
+        a.kxnorw(k1, k1, k1)?;
+        a.vpgatherdd(zmm0.k1(), dword_ptr(rdi + zmm1 * 2))?;
+        a.vpmovdw(ymmword_ptr(rdx), zmm0)?;
+        a.add(rsi, 64)?;
+        a.add(rdx, 32)?;
+        a.dec(ecx)?;
+        a.jne(top)?;
+        a.vzeroupper()?;
+        a.ret()?;
+        Ok(a)
+    };
+    assemble(&mut build().map_err(|e| ExecutionError(e.to_string()))?)
+}
+
+#[cfg(test)]
+mod mixed_head_tests {
+    use super::*;
+
+    #[test]
+    fn native_mixed_head_gather_restores_bf16_token_order() {
+        let f = crate::core::isa::feature;
+        if !(f("avx512f") && f("avx512bw")) {
+            return;
+        }
+        let count = 64;
+        let mut source: Vec<u16> = (0..count).map(|i| (i * 1703 + 0x7f80) as u16).collect();
+        source.push(0xdead); // A 32-bit gather may read this after the last logit.
+        let map: Vec<_> = (0..count).map(|i| ((i * 13 + 63) % count) as u32).collect();
+        let kernel = mixed_head_gather(count).unwrap();
+        let page = crate::jit::arch::map_exec(kernel.bytes.len(), |mem| {
+            mem.copy_from_slice(&kernel.bytes)
+        })
+        .unwrap();
+        let run: unsafe extern "sysv64" fn(*const u16, *const u32, *mut u16) =
+            unsafe { std::mem::transmute(page.as_ptr()) };
+        let mut output = vec![0xf00d; count + 1];
+        unsafe { run(source.as_ptr(), map.as_ptr(), output.as_mut_ptr()) };
+        assert_eq!(output[count], 0xf00d);
+        for (&got, &index) in output.iter().zip(&map) {
+            assert_eq!(got, source[index as usize]);
+        }
+    }
+}

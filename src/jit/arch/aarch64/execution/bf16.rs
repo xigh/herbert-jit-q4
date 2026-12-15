@@ -34,14 +34,14 @@ pub fn tile_selector(gemm: &CompiledGemm) -> Result<GeneratedKernel, ExecutionEr
         shape.k * format.elem_bytes()
     };
     let b_column = if int8 {
-        crate::jit::int8::block_bytes(shape.k, gemm.options().neon.w_q4) / 16
+        crate::jit::int8::packed_block_bytes(shape.k, &gemm.options().neon) / 16
     } else {
         shape.k_pairs() * 4
     };
     debug_assert_eq!(
         b_column * 16,
         if int8 {
-            crate::jit::int8::block_bytes(shape.k, gemm.options().neon.w_q4)
+            crate::jit::int8::packed_block_bytes(shape.k, &gemm.options().neon)
         } else {
             b_block_bytes(shape.k_pairs())
         }

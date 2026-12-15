@@ -242,7 +242,8 @@ impl Runner {
             .lower_output(
                 &mut builder,
                 w.final_norm,
-                head,
+                (head, w.lm_head_format),
+                None,
                 logits,
                 true_vocab,
                 argmax,

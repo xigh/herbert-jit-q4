@@ -275,7 +275,22 @@ impl Engine {
         )?;
         let started = Instant::now();
         crate::jit::int8::q4_s16_count_reset();
-        let (config, model) = crate::engine::loader::load_bf16_model(model_dir, true)?;
+        let packed_importance = tuning.q4_packed_importance.as_deref();
+        let simulated_importance = tuning.w4_sim_importance.as_deref();
+        if (packed_importance.is_some() && (!tuning.kernels.neon.w_q4 || tuning.kernels.neon.w4_sim))
+            || (simulated_importance.is_some() && !tuning.kernels.neon.w4_sim)
+            || (packed_importance.is_some() && simulated_importance.is_some())
+        {
+            return Err(crate::core::error::HerbertError::ModelLoad(
+                "Q4 importance source differs from the selected packed or simulated path".into(),
+            ));
+        }
+        let (config, model) = crate::engine::loader::load_bf16_model_with_head_rows(
+            model_dir, true, packed_importance.or(simulated_importance),
+            tuning.w4_sim_head_rows.as_ref(), tuning.w4_sim_head_errors.as_deref(), tuning.w4_sim_projection.as_deref(),
+            tuning.w4_sim_overlay.as_deref(), tuning.q4_int8_projections.as_deref(),
+            tuning.q4_layout_projections.as_deref(), tuning.q4_native_head_rows.as_deref(),
+        )?;
         let model = Box::new(model);
         let geo = geometry::geometry(&config, &model)?;
         let delta_packs = crate::engine::packs::delta_packs(&model)?;
@@ -409,6 +424,7 @@ impl Engine {
                 pmu: None,
                 trace_blocks: reserved.div_ceil(batch).clamp(1, 512),
                 prefill_only: true,
+                layer_hidden: measure.layer_hidden,
             };
             eprintln!("[engine] HERBERT_PREFILL_PROFILE: prefill regime stamped, trace of {} blocks of {batch} rows", profiled.trace_blocks);
             &profiled
@@ -441,8 +457,16 @@ impl Engine {
             geo.delta,
             tuning.executor_options(),
         )?;
-        // Qwen4: the n-gram tables of its PLE layers, read in place from the shards or from the
-        // int8 table (`--tune ple.ngram`).
+        if measure.layer_hidden {
+            if !matches!(model.config.model_type.as_str(), "qwen3_5" | "qwen3_5_text") {
+                return Err(HerbertError::Backend(
+                    "layer hidden capture requires dense Qwen3.5".into(),
+                ));
+            }
+            runner.enable_layer_hidden();
+        }
+        // Qwen4: the n-gram tables of its PLE layers, read in place from the shards or from the int8 table
+        // (`--tune ple.ngram`).
         if let Some(q) = &model.config.qwen4 {
             let dir = crate::model::loader::resolve_model_dir(model_dir)?;
             let tables = crate::jit::qwen4::open_tables(
@@ -1159,6 +1183,9 @@ impl Engine {
     /// Every matrix the engine reads: the head, the projections, the experts.
     fn matrices<'a>(model: &'a Model, layers: &'a [LayerWeights<'_>]) -> Vec<&'a [u16]> {
         let mut slices: Vec<&[u16]> = vec![&model.lm_head.data_r16];
+        if let Some(head) = &model.mixed_head {
+            slices.extend([&head.q4.data_r16[..], &head.int8.data_r16[..]]);
+        }
         for l in layers {
             slices.extend([l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down]);
             if let crate::jit::Mixer::GatedDeltaNet(d) = &l.mixer {
@@ -1214,6 +1241,8 @@ impl Engine {
             layers,
             final_norm: &model.norm,
             lm_head: &model.lm_head.data_r16,
+            lm_head_format: model.lm_head.format,
+            mixed_head: model.mixed_head.as_ref(),
             gemma: model.gemma.as_ref().map(|g| crate::jit::GemmaModelWeights {
                 ple: g.ple.as_ref().map(|p| crate::jit::PleWeights {
                     table: &p.table,

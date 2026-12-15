@@ -117,14 +117,36 @@ impl Target for X86 {
     /// `--int8` / `--q4`: the shapes that take them run `gemm_int8.rs` (AVX-512 VNNI, AVX-VNNI, or
     /// AVX2 without VNNI).
     fn gemm_plan(shape: crate::jit::ir::GemmShape, rows: usize) -> crate::jit::emit::GemmPlan {
-        let mut neon = crate::jit::knobs::knobs().neon;
         if crate::jit::int8::gemm(shape.n, shape.k) {
-            neon.w_q4 = crate::jit::int8::q4_for(shape.n);
-            neon.q4_s16 = crate::jit::int8::q4_s16(shape.n, shape.k);
+            let format = crate::model::weight::PackedWeightFormat::quantized_for(shape.n, shape.k);
+            return Self::gemm_plan_for_format(shape, rows, format);
+        }
+        Self::gemm_plan_bf16(shape, rows)
+    }
+
+    fn gemm_plan_for_format(
+        shape: crate::jit::ir::GemmShape,
+        rows: usize,
+        format: crate::model::weight::PackedWeightFormat,
+    ) -> crate::jit::emit::GemmPlan {
+        use crate::model::weight::PackedWeightFormat as Format;
+        let mut neon = crate::jit::knobs::knobs().neon;
+        if format.is_quantized() {
+            neon.w_int8 = true;
+            neon.w_q4 = format.is_q4();
+            neon.int8_packed_bf16_scale = format == Format::Int8Compact;
+            neon.q4_s16 = format.q4_scale16();
+            neon.q4_packed_bf16_scale = format.q4_compact();
+            neon.q4_packed_group = format.q4_group();
+            neon.q4_affine = matches!(format, Format::Q4Affine | Format::Q4AffineBf16);
+            neon.q4_affine_bf16 = format == Format::Q4AffineBf16;
+            neon.q4_table = format == Format::Q4Table;
+            neon.q4_super8 = format == Format::Q4Super8;
             let max_rows = if neon.w_sse42 {
                 gemm_int8_sse42::MAX_ROWS
             } else {
-                gemm_int8::max_rows()
+                let rows = gemm_int8::max_rows();
+                if neon.q4_super8 { rows.min(gemm_int8::ZMM_SUPER8_ROWS) } else { rows }
             };
             let tile = TileShape {
                 mr: if rows == 1 { 1 } else { max_rows },

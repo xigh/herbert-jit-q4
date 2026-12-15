@@ -36,6 +36,7 @@ pub mod execution;
 pub mod gated_norm;
 pub mod gemm;
 pub mod int8;
+pub(crate) mod q4_layout;
 pub mod ir;
 pub mod knobs;
 pub mod listing;
@@ -299,3 +300,6 @@ pub(crate) fn x86_production_tile(shape: GemmShape) -> TileShape {
         }
     }
 }
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod q4_group_bench;

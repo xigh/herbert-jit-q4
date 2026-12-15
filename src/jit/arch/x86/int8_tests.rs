@@ -197,6 +197,148 @@ fn int8_gemm_matches_reference() {
 }
 
 #[test]
+fn d2_affine_x86_matches_packed_reference() {
+    check_affine_x86(AffineTestLayout::Fp16, 96, 2);
+}
+
+#[test]
+fn d2_affine_bf16_avx512_matches_packed_reference() {
+    check_affine_x86(AffineTestLayout::Bf16, 96, 2);
+}
+
+#[test]
+fn d3_super8_avx512_matches_packed_reference() {
+    for k in [32, 256, 288, 544] {
+        for mr in [1, 2, 4, 8] {
+            check_affine_x86(AffineTestLayout::Super8, k, mr);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AffineTestLayout {
+    Fp16,
+    Bf16,
+    Super8,
+}
+
+fn check_affine_x86(layout: AffineTestLayout, k: usize, mr: usize) {
+    use super::gemm_int8::{self, YmmDot};
+    use crate::jit::q4_layout::{
+        D2_GROUP_BYTES, D3_GROUP_BYTES, D3_SUPER_BYTES, pack_affine, pack_affine_bf16,
+        pack_super8, super8_block_bytes,
+    };
+
+    let feature = crate::core::isa::feature;
+    let super8 = layout == AffineTestLayout::Super8;
+    let bf16_parameters = layout == AffineTestLayout::Bf16;
+    if (layout != AffineTestLayout::Fp16 && (!gemm_int8::zmm() || mr > gemm_int8::max_rows()))
+        || (layout != AffineTestLayout::Bf16 && !feature("f16c"))
+        || !feature("avx2") || !feature("fma")
+    {
+        return;
+    }
+    let n = 32usize;
+    let mut seed = 41;
+    let weights: Vec<_> = (0..n * k).map(|_| bf16(rng(&mut seed) - 0.3)).collect();
+    let mut packed = match layout {
+        AffineTestLayout::Fp16 => pack_affine(&weights, k, 3, None),
+        AffineTestLayout::Bf16 => pack_affine_bf16(&weights, k, 3, None),
+        AffineTestLayout::Super8 => pack_super8(&weights, k, 3, None),
+    };
+    let pitch = if super8 { super8_block_bytes(k) } else { k / GROUP * D2_GROUP_BYTES };
+    if !super8 {
+        let minimum = if bf16_parameters {
+            half::bf16::from_f32(-0.75).to_bits()
+        } else {
+            half::f16::from_f32(-0.75).to_bits()
+        };
+        packed[256..258].copy_from_slice(&0u16.to_le_bytes());
+        packed[288..290].copy_from_slice(&minimum.to_le_bytes());
+    }
+    let activation: Vec<_> = (0..mr * k).map(|_| bf16(rng(&mut seed))).collect();
+    let quantized = quantize(&activation, mr, k);
+    let spec = MicroKernelSpec {
+        mr, nr: 16, k_pairs: k / 2, k_odd: false, lda_bytes: a_row_bytes(k),
+        a_fmt: AFormat::Bf16, ldc_bytes: n * 4, n_tail: 16, out_bf16: false,
+        opts: KernelOptions {
+            neon: NeonOptions { w_int8: true, w_q4: true, q4_affine: !super8, q4_affine_bf16: bf16_parameters, q4_super8: super8, ..Default::default() },
+            ..Default::default()
+        },
+        k_dynamic: false,
+    };
+    let mut kernels = Vec::new();
+    if layout == AffineTestLayout::Fp16 {
+        kernels.push(("AVX2", gemm_int8::emit_ymm(&spec, YmmDot::Avx2Words).unwrap()));
+        if feature("avxvnni") {
+            kernels.push(("AVX-VNNI", gemm_int8::emit_ymm(&spec, YmmDot::Vnni).unwrap()));
+        }
+    }
+    if gemm_int8::zmm() {
+        kernels.push(("AVX-512", gemm_int8::emit(&spec).unwrap()));
+        let mut scale_last = spec.clone();
+        scale_last.opts.neon.q4_affine_scale_last = true;
+        kernels.push(("AVX-512 late scale", gemm_int8::emit(&scale_last).unwrap()));
+    }
+    for (name, bytes) in kernels {
+        let page = exec(&bytes);
+        let run: unsafe extern "sysv64" fn(*const u8, *const u8, *mut f32) =
+            unsafe { std::mem::transmute(page.as_ptr()) };
+        let mut output = vec![0f32; mr * n];
+        for block in 0..n / 16 {
+            unsafe {
+                run(quantized.as_ptr(), packed.as_ptr().add(block * pitch),
+                    output.as_mut_ptr().add(block * 16));
+            }
+        }
+        for i in 0..mr {
+            let row = &quantized[i * a_row_bytes(k)..][..a_row_bytes(k)];
+            for j in 0..n {
+                let lane = j % 16;
+                let mut expected = 0.0f64;
+                for g in 0..k / GROUP {
+                    let block = j / 16 * pitch;
+                    let parameter = |at| {
+                        let bits = u16::from_le_bytes([packed[at], packed[at + 1]]);
+                        f64::from(if bf16_parameters {
+                            half::bf16::from_bits(bits).to_f32()
+                        } else {
+                            half::f16::from_bits(bits).to_f32()
+                        })
+                    };
+                    let (base, d, m) = if super8 && g < k / 256 * 8 {
+                        let group = block + g / 8 * D3_SUPER_BYTES;
+                        let base = group + g % 8 * D3_GROUP_BYTES;
+                        (
+                            base,
+                            parameter(group + 2304 + lane * 2) * f64::from(packed[base + 256 + lane]),
+                            -parameter(group + 2336 + lane * 2) * f64::from(packed[base + 272 + lane]),
+                        )
+                    } else {
+                        let base = if super8 {
+                            block + k / 256 * D3_SUPER_BYTES + g % 8 * D2_GROUP_BYTES
+                        } else {
+                            block + g * D2_GROUP_BYTES
+                        };
+                        (base, parameter(base + 256 + lane * 2), parameter(base + 288 + lane * 2))
+                    };
+                    let sa = f64::from(f32::from_le_bytes(row[k + 8 * g..][..4].try_into().unwrap()));
+                    for t in 0..GROUP {
+                        let byte = packed[base + (t / 8) * 64 + lane * 4 + t % 4];
+                        let u = (byte >> (4 * (t / 4 % 2))) & 15;
+                        let a = row[g * GROUP + t] as i8;
+                        expected += sa * f64::from(a) * (d * f64::from(u) + m);
+                    }
+                }
+                let actual = f64::from(output[i * n + j]);
+                assert!((actual - expected).abs() <= 2e-5 * (1.0 + expected.abs()),
+                        "{name}, row {i}, column {j}: {actual} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
 fn q4_gemm_matches_reference() {
     gemm_check(true);
 }
@@ -1222,6 +1364,186 @@ fn int8_ymm_dot_speed() {
                     macs / best.as_secs_f64() / 1e9,
                     bytes.len()
                 );
+            }
+        }
+    }
+}
+
+/// Compare emitted AVX-512 Q4 kernels with shared g32 activation metadata.
+#[test]
+#[ignore = "a speed measurement, run by hand"]
+fn q4_weight_group_speed_zmm() {
+    for feature in ["avx512f", "avx512bw", "avx512vnni"] {
+        assert!(crate::core::isa::feature(feature), "missing {feature}");
+    }
+    crate::jit::q4_group_bench::run(&[1, 2, 8], &[32, 16, 64], true, |spec, group| match group {
+        16 => super::gemm_int8::emit_zmm_g16(spec),
+        64 => super::gemm_int8::emit_zmm_g64(spec),
+        _ => super::gemm_int8::emit_with(spec, true),
+    });
+}
+
+/// Compare emitted AVX2 Q4 kernels with shared g32 activation metadata.
+#[test]
+#[ignore = "a speed measurement, run by hand"]
+fn q4_weight_group_speed_ymm() {
+    for feature in ["avx2", "fma"] {
+        assert!(crate::core::isa::feature(feature), "missing {feature}");
+    }
+    q4_weight_group_speed_ymm_with(super::gemm_int8::YmmDot::Avx2Words);
+}
+
+/// Compare emitted AVX-VNNI Q4 kernels with shared g32 activation metadata.
+#[test]
+#[ignore = "a speed measurement, run by hand"]
+fn q4_weight_group_speed_vnni() {
+    assert!(crate::core::isa::feature("avxvnni"), "missing AVX-VNNI");
+    q4_weight_group_speed_ymm_with(super::gemm_int8::YmmDot::Vnni);
+}
+
+fn q4_weight_group_speed_ymm_with(dot: super::gemm_int8::YmmDot) {
+    crate::jit::q4_group_bench::run(&[1, 2], &[32, 16, 64], true, |spec, group| match group {
+        16 => super::gemm_int8::emit_ymm_g16(spec, dot),
+        64 => super::gemm_int8::emit_ymm_g64(spec, dot),
+        _ => super::gemm_int8::emit_ymm(spec, dot),
+    });
+}
+
+#[test]
+fn d4_table_avx512_gemm_matches_packed_reference() {
+    if !super::gemm_int8::zmm() || !crate::core::isa::feature("f16c") {
+        return;
+    }
+    for mr in [1, 2, 4, 8] {
+        if mr <= super::gemm_int8::max_rows() {
+            crate::jit::q4_layout::table_gemm_oracle(mr, 32, super::gemm_int8::emit);
+        }
+    }
+}
+
+#[test]
+#[ignore = "pinned microbenchmark; run outside a model campaign"]
+fn q4_layout_speed_avx512() {
+    use crate::jit::q4_layout::{pack_affine, pack_affine_bf16, pack_super8, pack_table};
+    use std::{hint::black_box, time::Instant};
+
+    assert!(super::gemm_int8::zmm() && crate::core::isa::feature("f16c"));
+    let out = std::path::PathBuf::from(std::env::var_os("HERBERT_Q4_LAYOUT_OUTPUT").unwrap());
+    assert!(out.is_dir());
+    let llc_bytes: usize = std::env::var("HERBERT_Q4_LAYOUT_LLC_BYTES")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (n, k) = (16, 1024);
+    let stride = a_row_bytes(k);
+    let mut seed = 41;
+    let activations: Vec<_> = (0..8 * k).map(|_| bf16(rng(&mut seed))).collect();
+    let qa = quantize(&activations, 8, k);
+
+    const NAMES: [&str; 8] = [
+        "g32", "table", "affine-bf16", "affine-fp16", "super8",
+        "affine-bf16-last", "affine-fp16-last", "super8-last",
+    ];
+    let weights: Vec<_> = (0..n * k).map(|_| bf16(rng(&mut seed))).collect();
+    let importance: Vec<_> = (0..k).map(|i| (1 + i % 11) as f32 / 6.0).collect();
+    let importance = Some(importance.as_slice());
+    let base_blocks = [
+        crate::jit::int8::pack_q4_grouped_with_importance(
+            &weights, n, k, GROUP, true, 3, 1, true, importance,
+        ),
+        pack_table(&weights, k, 3, importance),
+        pack_affine_bf16(&weights, k, 3, importance),
+        pack_affine(&weights, k, 3, importance),
+        pack_super8(&weights, k, 3, importance),
+    ];
+    let index = |layout: usize| {
+        if layout < base_blocks.len() { layout } else { layout - 3 }
+    };
+    let banks = base_blocks
+        .each_ref()
+        .map(|one| one.repeat((4 * llc_bytes).div_ceil(one.len())));
+
+    println!("\nlayout,regime,mr,round,gmac_s,code_bytes,tile_weight_bytes,working_weight_bytes");
+    for mr in [1, 2, 4, 8] {
+        let kernel = |name: &str| {
+            let spec = MicroKernelSpec {
+                mr,
+                nr: n,
+                k_pairs: k / 2,
+                k_odd: false,
+                lda_bytes: stride,
+                a_fmt: AFormat::Bf16,
+                ldc_bytes: n * 4,
+                n_tail: n,
+                out_bf16: false,
+                opts: KernelOptions {
+                    neon: NeonOptions {
+                        w_int8: true,
+                        w_q4: true,
+                        q4_table: name == "table",
+                        q4_packed_bf16_scale: name == "g32",
+                        q4_affine: name.starts_with("affine-"),
+                        q4_affine_bf16: name.starts_with("affine-bf16"),
+                        q4_super8: name.starts_with("super8"),
+                        q4_affine_scale_last: name.ends_with("-last"),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                k_dynamic: false,
+            };
+            let bytes = super::gemm_int8::emit(&spec).unwrap();
+            std::fs::write(
+                out.join(format!("{name}-mr{mr}.asm")),
+                crate::jit::listing::disassemble(&bytes, 0),
+            )
+            .unwrap();
+            (exec(&bytes), bytes.len())
+        };
+        let kernels = NAMES.map(kernel);
+        let mut output = vec![0.0f32; mr * n];
+        for (regime, repeats) in [("warm", 200_000), ("stream", 8)] {
+            let mut measure = |layout: usize, timed: bool| {
+                let (page, _) = &kernels[layout];
+                let run: unsafe extern "sysv64" fn(*const u8, *const u8, *mut f32) =
+                    unsafe { std::mem::transmute(page.as_ptr()) };
+                let weights = if regime == "warm" {
+                    &base_blocks[index(layout)]
+                } else {
+                    &banks[index(layout)]
+                };
+                let start = Instant::now();
+                let block_bytes = base_blocks[index(layout)].len();
+                for _ in 0..if timed { repeats } else { 1 } {
+                    for block in weights.chunks_exact(block_bytes) {
+                        unsafe { run(qa.as_ptr(), block.as_ptr(), output.as_mut_ptr()) };
+                    }
+                }
+                black_box(&output);
+                start.elapsed().as_secs_f64()
+            };
+            for layout in 0..NAMES.len() {
+                measure(layout, false);
+            }
+            for round in 0..7 {
+                for step in 0..NAMES.len() {
+                    let layout = (round + step) % NAMES.len();
+                    let name = NAMES[layout];
+                    let seconds = measure(layout, true);
+                    let block_bytes = base_blocks[index(layout)].len();
+                    let working_bytes = if regime == "warm" {
+                        block_bytes
+                    } else {
+                        banks[index(layout)].len()
+                    };
+                    let count = working_bytes / block_bytes;
+                    let macs = (count * repeats * mr * n * k) as f64;
+                    println!(
+                        "{name},{regime},{mr},{round},{:.8},{},{block_bytes},{working_bytes}",
+                        macs / seconds / 1e9,
+                        kernels[layout].1
+                    );
+                }
             }
         }
     }

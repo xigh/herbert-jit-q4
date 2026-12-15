@@ -365,6 +365,7 @@ impl Lfm2Enc {
                     .collect();
                 return Ok(PackedBf16R16Weight {
                     data_r16: crate::core::hugepages::HugeVec::from_vec(words),
+                    format: crate::model::weight::PackedWeightFormat::quantized_for(n, k),
                     n,
                     k,
                     k_even: k,

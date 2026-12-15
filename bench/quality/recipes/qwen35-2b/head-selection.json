@@ -1,0 +1,10 @@
+{
+  "rows": 31040,
+  "vocab": 248320,
+  "fraction": "1/8",
+  "mode": "frequency",
+  "calibration_sha256": "2a0118c633250aad448cfc2d103e10a731af6974dab1738ca19261fce3587b80",
+  "evaluation_sha256": "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08",
+  "tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+  "selected_sha256": "b1f1e55a74c10a25fad71371b5dffad554a60e3a0acf3d0a409dc44554e458be"
+}

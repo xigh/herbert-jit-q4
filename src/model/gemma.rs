@@ -780,6 +780,7 @@ pub fn load_model(
             final_norm.ok_or_else(|| missing("model.language_model.norm.weight"))?,
         ),
         lm_head,
+        mixed_head: None,
         config: config.clone(),
         cos_cache: AVec::from_vec(cos),
         sin_cache: AVec::from_vec(sin),

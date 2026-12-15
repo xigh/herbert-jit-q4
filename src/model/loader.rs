@@ -1452,6 +1452,137 @@ impl PartialLayer {
     }
 }
 
+pub(crate) struct Q4ProjectionImportance(HashMap<usize, HashMap<String, Vec<f32>>>);
+
+impl Q4ProjectionImportance {
+    pub(crate) fn for_projection(&self, name: &str) -> Option<&[f32]> {
+        match classify(name, None) {
+            Kind::Matrix { layer, field } | Kind::F32 { layer, field } => {
+                self.0.get(&layer)?.get(field).map(Vec::as_slice)
+            }
+            Kind::LmHead => self.0.get(&usize::MAX)?.get("head").map(Vec::as_slice),
+            _ if name == "lm_head.weight (tied)" => self.0.get(&usize::MAX)?.get("head").map(Vec::as_slice),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn load_q4_projection_importance(path: &Path, config: &Config) -> Result<Q4ProjectionImportance> {
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        source_sha256: String,
+        layers: usize,
+        weights: HashMap<String, Vec<f32>>,
+    }
+    let raw: Sidecar = serde_json::from_slice(&std::fs::read(path)?)?;
+    if raw.layers != config.num_layers || raw.weights.is_empty() || config.qwen_moe.is_some()
+        || !matches!(config.model_type.as_str(), "qwen3_5" | "qwen3_5_text") {
+        return Err(HerbertError::ModelLoad("importance sidecar does not match dense Qwen3.5".into()));
+    }
+    let count = raw.weights.len();
+    let mut weights = HashMap::<usize, HashMap<String, Vec<f32>>>::new();
+    for (name, values) in raw.weights {
+        let key = name.split_once(':').and_then(|(layer, field)| {
+            let layer = if layer == "final" { usize::MAX } else { layer.parse::<usize>().ok()? };
+            (layer < config.num_layers || (layer == usize::MAX && field == "head")).then_some((layer, field))
+        });
+        let Some((layer, field)) = key else {
+            return Err(HerbertError::ModelLoad(format!("invalid importance key {name}")));
+        };
+        if values.is_empty() || values.iter().any(|value| !value.is_finite() || *value < 0.0)
+            || values.iter().all(|value| *value == 0.0) {
+            return Err(HerbertError::ModelLoad(format!("invalid importance values for {name}")));
+        }
+        weights.entry(layer).or_default().insert(field.to_owned(), values);
+    }
+    eprintln!("[w4-sim] loaded {count} external importance vectors, source SHA-256 {}", raw.source_sha256);
+    Ok(Q4ProjectionImportance(weights))
+}
+
+pub(crate) struct Q4NormImportance {
+    weights: HashMap<(usize, &'static str), Vec<f32>>,
+    include_head: bool,
+}
+
+impl Q4NormImportance {
+    pub(crate) fn for_projection(&self, name: &str) -> Option<&[f32]> {
+        let key = match classify(name, None) {
+            Kind::Matrix { layer, field: "q_proj" | "k_proj" | "v_proj" | "in_proj_qkv" | "in_proj_z" } |
+            Kind::F32 { layer, field: "in_proj_a" | "in_proj_b" } => (layer, "input_layernorm"),
+            Kind::Matrix { layer, field: "gate_proj" | "up_proj" } => (layer, "post_attention_layernorm"),
+            Kind::LmHead if self.include_head => (usize::MAX, "final_norm"),
+            _ if self.include_head && name == "lm_head.weight (tied)" => (usize::MAX, "final_norm"),
+            _ => return None,
+        };
+        self.weights.get(&key).map(Vec::as_slice)
+    }
+}
+
+/// Read only the small normalization vectors before shard-parallel projection packing.
+pub(crate) fn load_q4_norm_importance(
+    model_dir: &Path,
+    config: &Config,
+    include_head: bool,
+) -> Result<Q4NormImportance> {
+    if !matches!(config.model_type.as_str(), "qwen3_5" | "qwen3_5_text") || config.qwen_moe.is_some() {
+        return Err(HerbertError::ModelLoad("norm importance simulation requires dense Qwen3.5".into()));
+    }
+    let model_dir = resolve_model_dir(model_dir)?;
+    let index_path = model_dir.join("model.safetensors.index.json");
+    let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if index_path.exists() {
+        #[derive(serde::Deserialize)]
+        struct Index { weight_map: HashMap<String, String> }
+        let index: Index = serde_json::from_slice(&std::fs::read(index_path)?)?;
+        for (name, shard) in index.weight_map {
+            match classify(&name, None) {
+                Kind::FinalNorm | Kind::Bf16 { field: "input_layernorm" | "post_attention_layernorm", .. } => {
+                    by_shard.entry(shard_file_name(&shard).to_owned()).or_default().push(name);
+                }
+                _ => {}
+            }
+        }
+    } else {
+        by_shard.insert("model.safetensors".into(), Vec::new());
+    }
+    let mut weights = HashMap::new();
+    for (shard, names) in by_shard {
+        let file = std::fs::File::open(model_dir.join(&shard))?;
+        // SAFETY: the checkpoint shard is opened read-only, as in load_model.
+        let mapped = unsafe { Mmap::map(&file) }?;
+        let tensors = SafeTensors::deserialize(&mapped).map_err(|e| {
+            HerbertError::ModelLoad(format!("cannot parse norm shard {shard}: {e}"))
+        })?;
+        let names = if names.is_empty() {
+            tensors.names().into_iter().cloned().collect()
+        } else {
+            names
+        };
+        for name in names {
+            let key = match classify(&name, None) {
+                Kind::Bf16 { layer, field: field @ ("input_layernorm" | "post_attention_layernorm") } => (layer, field),
+                Kind::FinalNorm if include_head => (usize::MAX, "final_norm"),
+                _ => continue,
+            };
+            let view = tensors.tensor(&name).map_err(|e| {
+                HerbertError::ModelLoad(format!("cannot read norm {name}: {e}"))
+            })?;
+            let values = load_bf16_from_view(&view, &name)?;
+            if values.len() != config.hidden_size {
+                return Err(HerbertError::ModelLoad(format!("unexpected width for norm {name}")));
+            }
+            weights.insert(key, values.into_iter().map(|value| {
+                let gamma = 1.0 + bf16_to_f32(value);
+                gamma * gamma
+            }).collect());
+        }
+    }
+    if weights.len() != 2 * config.num_layers + usize::from(include_head) {
+        return Err(HerbertError::ModelLoad("missing norms for M2 simulation".into()));
+    }
+    Ok(Q4NormImportance { weights, include_head })
+}
+
 /// Read the checkpoint. `pack(matrix, rows, columns, name)` turns each
 /// row-major bf16 matrix into the engine's weight; it runs on several threads,
 /// one slice of the shard's tensors each.
@@ -1978,6 +2109,7 @@ pub fn load_model(
             None => pack(raw, config.vocab_size, config.hidden_size, name),
         }
     };
+    let started_head_pack = std::time::Instant::now();
     let lm_head = match lm_head_raw {
         Some(raw) => head(&raw, "lm_head.weight")?,
         None if config.tie_word_embeddings => head(&embed_tokens, "lm_head.weight (tied)")?,
@@ -1987,6 +2119,10 @@ pub fn load_model(
             ))
         }
     };
+    eprintln!(
+        "[loader] packed language head {}x{} in {:.3} s",
+        config.vocab_size, config.hidden_size, started_head_pack.elapsed().as_secs_f64(),
+    );
     if let Some(g) = &config.granite {
         fold(&mut embed_tokens, g.embedding_multiplier, false);
     }
@@ -2052,6 +2188,7 @@ pub fn load_model(
         decoder_layers,
         norm: AVec::from_vec(norm),
         lm_head,
+        mixed_head: None,
         config: config.clone(),
         cos_cache: AVec::from_vec(cos_cache),
         sin_cache: AVec::from_vec(sin_cache),

@@ -745,6 +745,8 @@ impl Activation {
 /// and the most sensitive
 /// (`decay = exp(−exp(a_log)·dt)`, applied to the state at each step).
 pub struct DeltaWeights<'a> {
+    /// Packed formats for qkv, z and output, when set by the dense Qwen loader.
+    pub projection_formats: Option<[crate::model::weight::PackedWeightFormat; 3]>,
     /// `[conv_dim, hidden]`, R16. `conv_dim = key_dim + key_dim + value_dim`.
     pub in_proj_qkv: &'a [u16],
     /// `[value_dim, hidden]`, R16.
@@ -862,6 +864,8 @@ pub enum Mixer<'a> {
 /// The weights of a layer are borrowed. The projections are in R16 format,
 /// the norms are bf16 vectors.
 pub struct LayerWeights<'a> {
+    /// Packed formats for q, k, v, output, gate, up and down in dense Qwen.
+    pub projection_formats: Option<[crate::model::weight::PackedWeightFormat; 7]>,
     /// Input RMSNorm weights.
     pub input_norm: &'a [u16],
     /// RMSNorm weights preceding the MLP — **the role, not the tensor**.

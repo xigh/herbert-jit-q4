@@ -8,6 +8,8 @@ pub mod engine;
 pub mod geometry;
 pub mod lfm2enc;
 pub mod loader;
+mod projection_rule;
+mod simulation_overlay;
 pub mod packs;
 pub mod prefill_profile;
 pub mod tensors;

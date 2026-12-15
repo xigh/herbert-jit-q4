@@ -7,10 +7,14 @@
 //!   hkld kld    MODEL CORPUS.ids  OUT.kld [flags] [--chunks N]
 //!   hkld greedy MODEL PROMPTS.txt OUT.txt [flags] [--n 256]
 //!   hkld last   MODEL PROMPTS.txt OUT.bin [flags]
+//!   hkld speed  MODEL TOKENS.txt [flags] [--prefill N] [--decode N] [--repeat N]
 //!
 //!   flags:
 //!   --threads T          workers (default 8)
 //!   --q4                 4-bit weights, the grid of Q4_0 (signed max / -8), int8 activations
+//!   --w4-sim             measurement: the weights --q4 would pack, quantized then dequantized to bf16, float activations (the error of the weights alone)
+//!   --w4-sim-reference-bits 6|8  measurement: symmetric g32 W6A16/W8A16 instead of W4A16
+//!   --q4-head-int8       with --q4: the language head stays int8 (with --w4-sim it stays bf16, not quantized)
 //!   --q4-grid7           with --q4: the older grid, absmax / 7
 //!   --q4-grid8           with --q4: the grid of Q4_0, the default (accepted for older scripts)
 //!   --int8               int8 weights and activations
@@ -53,6 +57,9 @@
 //! to `--n` tokens in all, the end-of-sequence tokens ignored. OUT.txt: one line of generated ids
 //! per prompt. Two runs, two revisions or two machines compare with `diff`.
 //!
+//! `--w4-sim-shapes NxK=GROUP+NxK=GROUP` overrides the simulated group for specific projection
+//! shapes (up to eight). Use `int8` for W8A16 simulation with g32. Other shapes use `--w4-sim-group` or its g32 default.
+//!
 //! # `hkld last`: the logits of the last position
 //!
 //! Per prompt (PROMPTS.txt as above), from an empty context: a prefill, then the logits of its last
@@ -75,6 +82,207 @@ fn tuning_from(args: &[String]) -> Tuning {
     if flag("--q4") {
         (t.kernels.neon.w_int8, t.kernels.neon.w_q4) = (true, true);
     }
+    if flag("--int8-sse42") {
+        assert!(cfg!(target_arch = "x86_64") && flag("--int8") && !flag("--q4"),
+                "--int8-sse42 requires the x86-64 INT8 path");
+        t.kernels.neon.w_sse42 = true;
+    }
+    if flag("--q4-sse42") {
+        assert!(cfg!(target_arch = "x86_64") && flag("--q4"),
+                "--q4-sse42 requires the x86-64 Q4 path");
+        t.kernels.neon.w_sse42 = true;
+    }
+    if flag("--w4-sim") {
+        // The int8 / Q4 branch of the pack comes first and would ignore it silently: refuse.
+        assert!(
+            !flag("--q4") && !flag("--int8"),
+            "--w4-sim is the bf16 path with simulated 4-bit weights: not with --q4 / --int8"
+        );
+        t.kernels.neon.w4_sim = true;
+    }
+    if let Some(bits) = val(args, "--w4-sim-reference-bits") {
+        assert!(flag("--w4-sim"), "--w4-sim-reference-bits requires --w4-sim");
+        t.kernels.neon.w4_sim_reference_bits = match bits.as_str() {
+            "6" => 6,
+            "8" => 8,
+            _ => panic!("--w4-sim-reference-bits: expected 6 or 8"),
+        };
+    }
+    if let Some(g) = val(args, "--w4-sim-group") {
+        assert!(flag("--w4-sim"), "--w4-sim-group is for the simulation: with --w4-sim");
+        let g: u8 = g.parse().unwrap_or_else(|e| panic!("--w4-sim-group: {e}"));
+        assert!(matches!(g, 16 | 32 | 64), "--w4-sim-group: 16, 32 or 64");
+        t.kernels.neon.q4_sim_group = g;
+    }
+    if let Some(spec) = val(args, "--w4-sim-shapes") {
+        assert!(flag("--w4-sim"), "--w4-sim-shapes requires --w4-sim");
+        t.kernels.neon.q4_sim_shapes = shape_rules(&spec, true);
+    }
+    if let Some(group) = val(args, "--q4-pack-group") {
+        assert!(flag("--q4"), "--q4-pack-group requires --q4");
+        t.kernels.neon.q4_packed_group = group.parse().expect("invalid --q4-pack-group");
+        assert!(matches!(t.kernels.neon.q4_packed_group, 16 | 32 | 64), "expected group 16, 32 or 64");
+    }
+    if let Some(spec) = val(args, "--q4-pack-shapes") {
+        assert!(flag("--q4"), "--q4-pack-shapes requires --q4");
+        t.kernels.neon.q4_packed_shapes = shape_rules(&spec, false);
+    }
+    for (name, fmt) in [("--w4-sim-scale-f16", 1u8), ("--w4-sim-scale-bf16", 2)] {
+        if flag(name) {
+            assert!(flag("--w4-sim"), "{name} is for the simulation: with --w4-sim");
+            t.kernels.neon.q4_scale_fmt = fmt;
+        }
+    }
+    if flag("--q4-head-int8") {
+        t.kernels.neon.q4_head_int8 = true;
+    }
+    for (name, mode) in [("--q4-search-mse", 1u8), ("--q4-search-w2", 2), ("--q4-search-sw", 3), ("--q4-search-refit", 4), ("--q4-search-refit2", 5)] {
+        if flag(name) {
+            assert!(
+                flag("--q4") || flag("--w4-sim"),
+                "{name} changes the scale of the 4-bit groups: with --q4 or --w4-sim"
+            );
+            t.kernels.neon.q4_search = mode;
+        }
+    }
+    for (mode, prefix) in [("--w4-sim", "--w4-sim"), ("--q4", "--q4-packed")] {
+        let norm_flag = format!("{prefix}-norm-importance");
+        let sidecar_flag = format!("{prefix}-importance");
+        if let Some(value) = val(args, &norm_flag) {
+            assert!(flag(mode) && matches!(t.kernels.neon.q4_search, 1..=3),
+                    "{norm_flag} requires {mode} and a weighted M1 search");
+            t.kernels.neon.q4_norm_importance = match value.as_str() {
+                "body" => 1,
+                "all" => 2,
+                _ => panic!("{norm_flag}: body or all"),
+            };
+        }
+        if let Some(value) = val(args, &sidecar_flag) {
+            assert!(flag(mode) && matches!(t.kernels.neon.q4_search, 1..=3)
+                    && t.kernels.neon.q4_norm_importance == 0,
+                    "{sidecar_flag} requires {mode}, weighted M1 and one importance source");
+            if mode == "--q4" {
+                t.q4_packed_importance = Some(value.into());
+            } else {
+                t.w4_sim_importance = Some(value.into());
+            }
+        }
+    }
+    if let Some(value) = val(args, "--w4-sim-layout") {
+        use herbert_jit_q4::jit::emit::Q4SimLayout;
+        assert!(
+            flag("--w4-sim")
+                && t.kernels.neon.q4_search <= 3
+                && t.kernels.neon.q4_scale_fmt != 2
+                && val(args, "--w4-sim-group").is_none()
+                && val(args, "--w4-sim-shapes").is_none()
+                && !flag("--q4-grid7"),
+            "--w4-sim-layout requires W4 simulation with its own group and FP16 parameter layout"
+        );
+        t.kernels.neon.q4_sim_layout = match value.as_str() {
+            "affine" => Q4SimLayout::Affine,
+            "super6" => Q4SimLayout::SuperBlock6,
+            "super8" => Q4SimLayout::SuperBlock8,
+            "table" => Q4SimLayout::NonUniform,
+            "table-xs" => Q4SimLayout::NonUniformSuperBlock,
+            _ => panic!("--w4-sim-layout: affine, super6, super8, table or table-xs"),
+        };
+    }
+    if let Some(value) = val(args, "--w4-layout-threads") {
+        assert!(flag("--w4-sim-layout"), "--w4-layout-threads requires --w4-sim-layout");
+        let threads: usize = value.parse().expect("invalid value for --w4-layout-threads");
+        assert!((1..=64).contains(&threads), "--w4-layout-threads: expected 1 to 64 workers");
+        t.kernels.neon.q4_sim_layout_threads = threads;
+    }
+    if flag("--q4-layout-projections") {
+        t.q4_layout_projections = Some(
+            val(args, "--q4-layout-projections").expect("expected projection layout recipe"),
+        );
+    }
+    if flag("--q4-int8-projections") {
+        assert!(flag("--q4"), "--q4-int8-projections requires --q4");
+        t.q4_int8_projections = Some(val(args, "--q4-int8-projections").expect("expected projection rules"));
+    }
+    if let Some(rule) = val(args, "--w4-sim-projection") {
+        assert!(flag("--w4-sim"), "--w4-sim-projection requires W4 simulation");
+        t.w4_sim_projection = Some(rule);
+    }
+    if let Some(path) = val(args, "--w4-sim-overlay") {
+        t.w4_sim_overlay = Some(path.into());
+    }
+    if let Some(path) = val(args, "--w4-sim-head-errors") {
+        assert!(flag("--w4-sim") && !flag("--q4-head-int8"),
+                "--w4-sim-head-errors requires W4 simulation without the BF16 head override");
+        t.w4_sim_head_errors = Some(path.into());
+    }
+    if let Some(path) = val(args, "--q4-native-head-rows") {
+        assert!(flag("--q4"), "--q4-native-head-rows requires --q4");
+        t.q4_native_head_rows = Some(path.into());
+    }
+    let head_rows = val(args, "--w4-sim-head-rows");
+    let head_bits = val(args, "--w4-sim-head-bits");
+    assert!(head_bits.is_none() || head_rows.is_some(), "--w4-sim-head-bits requires a row list");
+    if let Some(path) = head_rows {
+        assert!(flag("--w4-sim") && !flag("--q4-head-int8"),
+                "--w4-sim-head-rows requires W4 simulation without the BF16 head override");
+        let bits = head_bits.map_or(8, |bits| bits.parse().expect("invalid --w4-sim-head-bits"));
+        assert!(matches!(bits, 5 | 6 | 8), "--w4-sim-head-bits: expected 5, 6 or 8");
+        t.w4_sim_head_rows = Some((bits, path.into()));
+    }
+    if let Some(value) = val(args, "--w4-sim-robust-loss") {
+        assert!(
+            flag("--w4-sim")
+                && t.kernels.neon.q4_search == 1
+                && t.kernels.neon.q4_norm_importance == 0
+                && t.w4_sim_importance.is_none()
+                && t.kernels.neon.q4_sim_layout == herbert_jit_q4::jit::emit::Q4SimLayout::Uniform
+                && t.w4_sim_head_rows.is_none(),
+            "--w4-sim-robust-loss requires uniform W4 simulation with --q4-search-mse and no importance"
+        );
+        t.kernels.neon.q4_robust_loss = match value.as_str() {
+            "1/2" => 1,
+            "3/4" => 2,
+            _ => panic!("--w4-sim-robust-loss: expected 1/2 or 3/4"),
+        };
+    }
+    if let Some(value) = val(args, "--q4-pack-threads") {
+        assert!(flag("--q4") && !flag("--q4-head-int8"), "--q4-pack-threads requires a Q4 head");
+        let threads: usize = value.parse().expect("invalid value for --q4-pack-threads");
+        assert!(threads > 0, "--q4-pack-threads requires at least one worker");
+        t.kernels.neon.q4_pack_threads = threads;
+    }
+    if flag("--int8-packed-bf16-scales") {
+        assert!(cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && t.kernels.neon.w_int8,
+                "--int8-packed-bf16-scales requires the x86-64 or AArch64 packed integer path");
+        t.kernels.neon.int8_packed_bf16_scale = true;
+    }
+    if flag("--q4-table") {
+        assert!(flag("--q4"), "--q4-table requires --q4");
+        t.kernels.neon.q4_table = true;
+    }
+    if flag("--q4-super8") {
+        assert!(flag("--q4"), "--q4-super8 requires --q4");
+        t.kernels.neon.q4_super8 = true;
+    }
+    if flag("--q4-affine-scale-last") {
+        assert!(cfg!(target_arch = "x86_64") && flag("--q4"),
+            "--q4-affine-scale-last requires AVX-512 Q4");
+        t.kernels.neon.q4_affine_scale_last = true;
+    }
+    if flag("--q4-affine-bf16") {
+        assert!(flag("--q4"), "--q4-affine-bf16 requires --q4");
+        t.kernels.neon.q4_affine = true;
+        t.kernels.neon.q4_affine_bf16 = true;
+    }
+    if flag("--q4-affine") {
+        assert!(flag("--q4"), "--q4-affine requires --q4");
+        t.kernels.neon.q4_affine = true;
+    }
+    if flag("--q4-packed-bf16-scales") {
+        assert!(cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && flag("--q4"),
+                "--q4-packed-bf16-scales requires the x86-64 or AArch64 Q4 path");
+        t.kernels.neon.q4_packed_bf16_scale = true;
+    }
     if flag("--q4-grid8") {
         t.kernels.neon.q4_grid8 = true;
     }
@@ -87,6 +295,23 @@ fn tuning_from(args: &[String]) -> Tuning {
             .unwrap_or_else(|e| panic!("--prefill-executor: {e}"));
     }
     t
+}
+
+fn shape_rules(spec: &str, simulated: bool) -> [(u32, u32, u8); 8] {
+    let mut rules = [(0, 0, 0); 8];
+    for (index, rule) in spec.split('+').enumerate() {
+        let (shape, group) = rule.split_once('=').expect("expected NxK=GROUP");
+        let (n, k) = shape.split_once('x').expect("expected NxK=GROUP");
+        let (n, k): (u32, u32) = (n.parse().expect("invalid rows"), k.parse().expect("invalid columns"));
+        let group: u8 = if simulated && group == "int8" { 8 } else { group.parse().expect("invalid group size") };
+        assert!(index < rules.len(), "at most eight shape rules");
+        assert!(n >= 64 && k != 0 && k.is_multiple_of(32), "shape is ineligible");
+        assert!((simulated && group == 8) || (matches!(group, 16 | 32 | 64) && k.is_multiple_of(u32::from(group))),
+                "incompatible group size");
+        assert!(!rules[..index].iter().any(|&(rows, cols, _)| rows == n && cols == k), "duplicate shape");
+        rules[index] = (n, k, group);
+    }
+    rules
 }
 
 fn val(args: &[String], k: &str) -> Option<String> {
@@ -304,6 +529,7 @@ fn greedy(args: &[String]) {
 
 /// `hkld last MODEL PROMPTS.txt OUT.bin [flags]`: per prompt, prefill then the last row's logits
 /// (f32, a u32 vocab size before each row); on stderr: argmax, top 5, non-finite values.
+/// `--layer-hidden PATH` also writes the final prompt row at every layer boundary as BF16.
 fn last(args: &[String]) {
     let model = &model_dir(&args[0]);
     let prompts: Vec<Vec<u32>> = std::io::BufReader::new(std::fs::File::open(&args[1]).unwrap())
@@ -318,20 +544,43 @@ fn last(args: &[String]) {
         .collect();
     let threads: usize = val(args, "--threads").map_or(8, |v| v.parse().unwrap());
     let tuning = tuning_from(args);
+    let hidden_path = val(args, "--layer-hidden");
+    let measure = Measure {
+        layer_hidden: hidden_path.is_some(),
+        ..Measure::none()
+    };
     let maxlen = prompts.iter().map(|p| p.len()).max().unwrap();
     let mut engine = Engine::load(
         model,
         threads,
         (maxlen + 16).next_multiple_of(16),
         &tuning,
-        &Measure::none(),
+        &measure,
     )
     .expect("engine");
     let vocab = engine.config().vocab_size;
+    let layers = engine.runner().layer_count();
+    let width = engine.config().hidden_size;
+    let mut hidden = hidden_path.map(|path| {
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(path).unwrap());
+        file.write_all(b"_layer__").unwrap();
+        for size in [prompts.len(), layers, width] {
+            file.write_all(&u32::try_from(size).unwrap().to_le_bytes()).unwrap();
+        }
+        file
+    });
     let mut f = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
     for p in &prompts {
         engine.reset();
         let am = engine.prefill(p).expect("prefill");
+        if let Some(file) = &mut hidden {
+            let capture = engine.runner().layer_hidden();
+            assert_eq!(capture.len(), layers * width);
+            file.write_all(&u32::try_from(p.len()).unwrap().to_le_bytes()).unwrap();
+            for bits in capture {
+                file.write_all(&bits.to_le_bytes()).unwrap();
+            }
+        }
         let row: Vec<f32> = engine.logits().iter().map(|&x| bf16_to_f32(x)).collect();
         f.write_all(&(vocab as u32).to_le_bytes()).unwrap();
         for v in &row {
@@ -356,6 +605,59 @@ fn last(args: &[String]) {
             top.join(" ")
         );
     }
+    f.flush().unwrap();
+    if let Some(file) = &mut hidden {
+        file.flush().unwrap();
+    }
+}
+
+/// `hkld speed MODEL TOKENS.txt [--prefill N] [--decode N] [--repeat N]`.
+/// The same token sequence is replayed with one untimed warmup and fresh state each repetition.
+fn speed(args: &[String]) {
+    let model = &model_dir(&args[0]);
+    let read_size = |flag, default| {
+        let n: usize = val(args, flag).map_or(default, |v| v.parse().unwrap());
+        assert!(n > 0, "{flag} must be positive");
+        n
+    };
+    let prefill = read_size("--prefill", 256);
+    let decode = read_size("--decode", 128);
+    let repetitions = read_size("--repeat", 5);
+    let threads = read_size("--threads", 8);
+    let tokens: Vec<u32> = std::fs::read_to_string(&args[1])
+        .unwrap()
+        .split_whitespace()
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let total = prefill.checked_add(decode).expect("context length");
+    assert!(tokens.len() >= total, "input must supply {total} tokens");
+    let (prompt, continuation) = tokens[..total].split_at(prefill);
+    let mut engine = Engine::load(
+        model,
+        threads,
+        total.checked_add(16).expect("context reserve").next_multiple_of(16),
+        &tuning_from(args),
+        &Measure::none(),
+    )
+    .expect("engine");
+    println!("repeat,prefill_tokens,prefill_seconds,decode_tokens,decode_seconds");
+    for rep in 0..=repetitions {
+        engine.reset();
+        let start = std::time::Instant::now();
+        engine.prefill(prompt).expect("prefill");
+        let prefill_seconds = start.elapsed().as_secs_f64();
+
+        let mut next = continuation[1..].iter().copied();
+        let start = std::time::Instant::now();
+        let generated = engine
+            .generate(continuation[0], decode, &mut |_, _| Ok(next.next()))
+            .expect("forced decode");
+        let decode_seconds = start.elapsed().as_secs_f64();
+        assert_eq!(generated, decode);
+        if rep != 0 {
+            println!("{rep},{prefill},{prefill_seconds:.9},{decode},{decode_seconds:.9}");
+        }
+    }
 }
 
 /// MODEL as the two binaries read it: a folder, or `org/name[@rev]` in the Hugging Face cache.
@@ -372,11 +674,16 @@ fn main() {
         Some("kld") => kld(&args[1..]),
         Some("greedy") => greedy(&args[1..]),
         Some("last") => last(&args[1..]),
-        _ => eprintln!(
+        Some("speed") => speed(&args[1..]),
+        _ => {
+            eprintln!(
             "usage: hkld kld MODEL CORPUS.ids OUT.kld [flags] [--chunks N] | hkld greedy MODEL \
-             PROMPTS.txt OUT.txt [flags] [--n 256] | hkld last MODEL PROMPTS.txt OUT.bin [flags]\n\
+             PROMPTS.txt OUT.txt [flags] [--n 256] | hkld last MODEL PROMPTS.txt OUT.bin [flags] [--layer-hidden PATH]\n\
+             hkld speed MODEL TOKENS.txt [flags] [--prefill N] [--decode N] [--repeat N]\n\
              flags: --threads T, --q4 [--q4-grid7], --int8, --prefill-executor E (the header of \
              bench/quality/hkld/src/main.rs)"
-        ),
+            );
+            std::process::exit(2);
+        }
     }
 }

@@ -31,7 +31,7 @@ pub const MAX_ROWS: usize = 2;
 
 /// What this kernel emits: quantized `A`, sixteen columns, one or two rows, `K` a multiple of 32.
 pub fn check(spec: &MicroKernelSpec) -> std::result::Result<(), Decline> {
-    let most = if spec.opts.neon.w_q4 {
+    let most = if spec.opts.neon.w_q4 && spec.opts.neon.q4_packed_group == 32 && !spec.opts.neon.q4_affine && !spec.opts.neon.q4_super8 && !spec.opts.neon.q4_table {
         super::gemm_q4::max_rows()
     } else {
         MAX_ROWS
@@ -48,7 +48,11 @@ pub fn check(spec: &MicroKernelSpec) -> std::result::Result<(), Decline> {
     {
         return Err(Decline::OutOfRegisters);
     }
-    if k == 0 || !k.is_multiple_of(GROUP) || spec.lda_bytes != a_row_bytes(k) {
+    let weight_group = spec.opts.neon.q4_packed_group;
+    if !matches!(weight_group, 16 | 32 | 64)
+        || (weight_group != 32 && !spec.opts.neon.w_q4)
+        || k == 0 || !k.is_multiple_of(GROUP.max(weight_group.into())) || spec.lda_bytes != a_row_bytes(k)
+    {
         return Err(Decline::OddK);
     }
     Ok(())
@@ -101,11 +105,18 @@ pub fn emit(spec: &MicroKernelSpec) -> Result<Vec<u8>> {
             }
         }
     }
-    // The sixteen f32 scales of the rows of `W`, then per row: · scale of `A`, int32 to f32,
-    // accumulate.
+    // The sixteen scales of the rows of `W`, widened to f32 for accumulation.
     let w = wset(0);
-    a.ldp(q(w), q(w + 1), post(X1, 32));
-    a.ldp(q(w + 2), q(w + 3), post(X1, 32));
+    if spec.opts.neon.int8_packed_bf16_scale {
+        a.ldp(q(24), q(25), post(X1, 32));
+        for (source, low) in [(24, w), (25, w + 2)] {
+            crate::jit::arch::aarch64::elem::widen(&mut a, low, source, false);
+            crate::jit::arch::aarch64::elem::widen(&mut a, low + 1, source, true);
+        }
+    } else {
+        a.ldp(q(w), q(w + 1), post(X1, 32));
+        a.ldp(q(w + 2), q(w + 3), post(X1, 32));
+    }
     for i in 0..mr {
         let sa = areg(i, 0);
         a.ldr(s(sa), post(x((6 + i) as u8), 4));

@@ -39,6 +39,9 @@ pub struct ModelWeights<'a> {
     /// With `tie_word_embeddings`, it's the R16 packing of `embed` — the
     /// base loader already produces it, there's nothing to decide here.
     pub lm_head: &'a [u16],
+    /// Encoding recorded when the language head was packed.
+    pub lm_head_format: crate::model::weight::PackedWeightFormat,
+    pub(crate) mixed_head: Option<&'a crate::model::weight::MixedHeadR16>,
     /// Gemma 4: the per-layer embeddings; `None` on Qwen3.5.
     pub gemma: Option<GemmaModelWeights<'a>>,
     /// Qwen4: the model's last mixer of the streams, which feeds the head in place of the final
@@ -444,6 +447,8 @@ pub struct Runner {
     generation_tokens: crate::core::avec::AVec<u32>,
     argmax_valid: bool,
     sched: Scheduler,
+    /// Last prompt row at each layer boundary, in a stable allocation for the mounted copy nodes.
+    layer_hidden: Box<[u16]>,
     shape: ModelShape,
     n_layers: usize,
     /// KV of all layers, **exact per layer**:
@@ -749,6 +754,7 @@ impl Runner {
             generation_tokens: crate::core::avec::AVec::new(),
             argmax_valid: false,
             sched,
+            layer_hidden: Box::default(),
             shape,
             n_layers,
             kv: crate::core::avec::AVec::zeroed(kv_total),
@@ -816,6 +822,7 @@ impl Runner {
     /// persistent states of the GatedDeltaNet mixers.
     pub fn reserved_bytes(&self) -> usize {
         self.sched.reserved_bytes()
+            + 2 * self.layer_hidden.len()
             + 2 * (self.kv.len()
                 + self
                     .ropes
@@ -832,6 +839,15 @@ impl Runner {
                 + self.qsa_tail.len()
                 + self.qsa_rope.0.len()
                 + self.qsa_rope.1.len())
+    }
+
+    pub(crate) fn enable_layer_hidden(&mut self) {
+        self.layer_hidden = vec![0; self.n_layers * self.shape.hidden].into_boxed_slice();
+    }
+
+    /// BF16 residual rows from the most recent prefill, in layer order, if enabled at mount.
+    pub fn layer_hidden(&self) -> &[u16] {
+        &self.layer_hidden
     }
 
     /// The hidden state of the last row of the last pass after the final norm (what the language

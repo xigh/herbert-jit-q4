@@ -225,6 +225,73 @@ A mixture of experts prefills its rows grouped by expert (each expert one GEMM o
 
 `--q4` quantizes the projections at load in groups of 32 weights with an f32 scale, activations in int8. The default grid is `Q4_0`'s (scale = signed max / −8, codes in [−8, 7], ggml's rule): at equal weights it gives llama.cpp's KL divergence (`bench/`). `--q4 --q4-grid7` keeps the older grid (scale = absmax / 7, codes in ±7), which has a higher KL; `--q4-grid8` is accepted and changes nothing.
 
+### Experimental native Q4 layouts
+
+For dense Qwen3.5, `hkld` and the Rust engine's `Tuning` expose compact BF16 scales, a nonuniform Q4 table, affine Q4 and Super8. These layouts keep INT8 activations. The ordinary `--q4` command still selects the original G32 format.
+
+For a small check on a CPU that supports the table kernel, set `model` to a local
+Qwen3.5-2B checkpoint with its safetensors and `tokenizer.json`. Use a Python
+environment with `tokenizers` and `numpy` installed. This example scores 255
+positions from one 512-token window of the bundled French corpus:
+
+```sh
+cargo build --locked --release -p hkld
+mkdir -p run-table
+python3 bench/quality/scripts/ids.py "$model" \
+  bench/quality/corpus/fr-miserables-t1.txt 512 1 0 0 run-table/corpus.ids
+target/release/hkld kld "$model" run-table/corpus.ids run-table/bf16.kld --threads 6
+target/release/hkld kld "$model" run-table/corpus.ids run-table/g32.kld --threads 6 --q4
+target/release/hkld kld "$model" run-table/corpus.ids run-table/table.kld --threads 6 --q4 --q4-table
+python3 bench/quality/scripts/cmp.py run-table/bf16.kld run-table/g32.kld run-table/g32.json
+python3 bench/quality/scripts/cmp.py run-table/bf16.kld run-table/table.kld run-table/table.json
+```
+
+Check the quantized run's loader log for `[q4-packed-table]` and record CPU features
+alongside the two comparisons. On AVX2 hardware that also advertises AVX-VNNI,
+export `HERBERT_NO_AVXVNNI=1` before the runs to exercise the AVX2 path.
+Use more windows and a second corpus before drawing conclusions about quality.
+
+With a compatible CPU, use `--q4-packed-bf16-scales` for compact G32. To mix formats, give it a `--q4-layout-projections` recipe made of exact checkpoint tensor names and layouts, separated by `+`. For example, `model.layers.0.mlp.down_proj.weight=table` selects the nonuniform table for that projection. `--q4-native-head-rows` accepts a JSON array of zero-based vocabulary row indices to pack in INT8. It uses compact G32 for the other head rows. Mixed layouts and mixed heads require AVX-512 VNNI or the AArch64 BF16 and DotProd path. A calibrated run can combine `--q4-search-sw` with `--q4-packed-importance` and a model-specific importance file.
+
+### Article #009 · Qwen3.5-2B recipe
+
+The results are discussed in [What four bits don't say](https://philippe-anel.fr/en/blog/2026/12/15/on-descend-9-quatre-bits/).
+
+The published sidecars in [the Qwen3.5-2B recipe directory](bench/quality/recipes/qwen35-2b) are the calibration weights, projection layout and 31,040 sorted output-head row IDs used in the original campaign. The row selection metadata records the tokenizer and corpus hashes. To regenerate the row IDs from the original calibration text, run `python3 bench/quality/scripts/select-head-rows.py "$model/tokenizer.json" "$calibration" "$evaluation" head-rows.json --vocab 248320 --fraction 1/8 --mode frequency`. The rank is descending frequency with token ID as the tie-breaker. The supplied importance sidecar contains the original M2 calibration weights, separate from the evaluation corpus.
+
+```sh
+recipe=bench/quality/recipes/qwen35-2b
+gzip -dc "$recipe/importance.json.gz" > importance.json
+target/release/hkld kld "$model" "$ids" mixed.kld --threads 6 --chunks 96 \
+  --q4 --q4-grid8 --q4-search-sw --q4-packed-importance importance.json \
+  --q4-packed-bf16-scales --q4-layout-projections "$(cat "$recipe/table-projections.txt")" \
+  --q4-native-head-rows "$recipe/head-rows.json"
+```
+
+The 96-window AVX-512 campaign for *What four bits don't say* used the development engine tree `936ffc155189db5b66f922f90edc2512735779bf`. The v0.3.0 port reproduces the table's exact target-token NLL on a 255-position AVX2 window. The full 96-window campaign and throughput have yet to be replayed on this release.
+
+### HTTP server checks
+
+The HTTP harness starts one server on loopback and sends three chat requests with caching disabled.
+It stores the responses, the server's prefill and decode rates, the client request times and the
+server process memory in `result.json`. Use a fresh output directory for each run.
+
+```sh
+cargo build --release --features serve --bin herbert-jit-llama-serve
+python3 bench/http/measure.py --out run-herbert -- \
+  target/release/herbert-jit-llama-serve "$model" --q4 --host 127.0.0.1 --port '{port}' --ctx 4096 --threads 6
+python3 bench/http/measure.py --out run-llama -- \
+  "$llama_server" -m "$gguf" --gpu-layers 0 --device none --parallel 1 \
+  --host 127.0.0.1 --port '{port}' --ctx-size 4096 --threads 6
+```
+
+Record the model and GGUF revisions, the CPU affinity and the two binary hashes alongside the results.
+The requests allow early end of generation. Compare the observed token counts alongside the rates.
+Use `--stream` on both measurements to record the time to the first visible text. The default completion
+budget is 64 tokens per request. Use `--tokens` on both runs to compare under a different budget.
+The output includes the memory measurement scope. On Linux, `--include-children` samples the summed
+resident memory of the server and its descendants. Shared pages can be counted in more than one process.
+
 ## Reproduce one line of the benchmark
 
 The release compares herbert with llama.cpp `5676dfbe0` (v1.0.0 is `b1b770d90d`, 7 commits later without code changes) and ik_llama.cpp `7aa7e014` on Qwen3.6-35B-A3B in pure `Q4_0` (`bench/q4_0-pure/` makes the GGUF). One line: the Ryzen 9 9900X, 12 threads, a 217-token prompt, published at 377 tok/s prefill and 21.3 tok/s decode. Start the server on the model (`Qwen/Qwen3.6-35B-A3B` once `hf download` has put it in the cache, about 70 GB, or its local folder):

@@ -169,12 +169,17 @@ fn assemble(spec: &MicroKernelSpec) -> std::result::Result<Vec<u8>, IcedError> {
     for c in 0..4usize {
         asm.psubd(iacc(c), toff)?;
         asm.cvtdq2ps(iacc(c), iacc(c))?;
-        asm.movups(vw, xmmword_ptr(rsi + (c * 16) as i32))?; // four f32 scales of W
+        if spec.opts.neon.packed_scale_bf16() {
+            asm.pmovzxwd(vw, qword_ptr(rsi + (c * 8) as i32))?;
+            asm.pslld(vw, 16u32)?;
+        } else {
+            asm.movups(vw, xmmword_ptr(rsi + (c * 16) as i32))?;
+        }
         asm.mulps(vw, ua)?;
         asm.mulps(iacc(c), vw)?;
         asm.addps(facc(c), iacc(c))?;
     }
-    asm.add(rsi, 64)?;
+    asm.add(rsi, if spec.opts.neon.packed_scale_bf16() { 32 } else { 64 })?;
     asm.add(r10, 8)?;
     asm.add(rdi, 32)?;
     asm.dec(ecx)?;

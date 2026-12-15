@@ -49,6 +49,24 @@ pub struct Tuning {
     /// `ngram_int8.bin`, of the model's directory, the first that matches the checkpoint
     /// (`""`, auto), the bf16 shards, that table demanded, or the table at PATH.
     pub ple_ngram: String,
+    /// Measurement-only import of per-projection activation importance for W4 simulation.
+    pub w4_sim_importance: Option<std::path::PathBuf>,
+    /// Measurement-only import of per-projection importance for native Q4 packing.
+    pub q4_packed_importance: Option<std::path::PathBuf>,
+    /// Row manifest for a native compact Q4/INT8 language head.
+    pub q4_native_head_rows: Option<std::path::PathBuf>,
+    /// Measurement-only higher precision for selected language-head rows.
+    pub w4_sim_head_rows: Option<(u8, std::path::PathBuf)>,
+    /// Measurement-only destination for the squared W4 error of each head row.
+    pub w4_sim_head_errors: Option<std::path::PathBuf>,
+    /// Measurement-only precision overrides for named Qwen projection families.
+    pub w4_sim_projection: Option<String>,
+    /// Packed INT8 overrides for named dense-Qwen projections when using Q4.
+    pub q4_int8_projections: Option<String>,
+    /// Exact projection names and packed Q4 layouts, separated by '+'.
+    pub q4_layout_projections: Option<String>,
+    /// Measurement-only import of already dequantized W4 projection weights.
+    pub w4_sim_overlay: Option<std::path::PathBuf>,
 }
 
 impl Default for Tuning {
@@ -65,6 +83,15 @@ impl Default for Tuning {
             pool: PoolSettings::default(),
             moe_row_prefill: false,
             ple_ngram: String::new(),
+            w4_sim_importance: None,
+            q4_packed_importance: None,
+            q4_native_head_rows: None,
+            w4_sim_head_rows: None,
+            w4_sim_head_errors: None,
+            w4_sim_projection: None,
+            q4_int8_projections: None,
+            q4_layout_projections: None,
+            w4_sim_overlay: None,
         }
     }
 }
@@ -139,6 +166,8 @@ pub struct Measure {
     pub trace_blocks: usize,
     /// The prefill regime only (the decode program emitted without stamps).
     pub prefill_only: bool,
+    /// Capture the last prompt row after every dense Qwen3.5 layer.
+    pub layer_hidden: bool,
 }
 
 impl Measure {
@@ -157,6 +186,7 @@ impl Measure {
             pmu: None,
             trace_blocks,
             prefill_only: false,
+            layer_hidden: false,
         }
     }
 
@@ -167,6 +197,7 @@ impl Measure {
             pmu: Some(event),
             trace_blocks,
             prefill_only: false,
+            layer_hidden: false,
         }
     }
 }

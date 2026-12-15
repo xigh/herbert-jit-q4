@@ -18,6 +18,7 @@ pub struct Model {
     pub norm: crate::core::avec::AVec<BF16>,
     /// `[vocab, hidden]` packed R16: the last GEMM of a token, `N = vocab`.
     pub lm_head: PackedBf16R16Weight,
+    pub(crate) mixed_head: Option<crate::model::weight::MixedHeadR16>,
     pub config: Config,
     /// `cos(pos · θ_i)`, `[max_position_embeddings, rotary_ndims / 2]` f32.
     pub cos_cache: crate::core::avec::AVec<f32>,

@@ -102,6 +102,24 @@ pub enum AmxF16A {
     F16,
 }
 
+/// Measurement-only layout used when simulating Q4 weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Q4SimLayout {
+    /// Symmetric groups with one scale (the existing simulator).
+    #[default]
+    Uniform,
+    /// Groups of 32 with an FP16 slope and offset.
+    Affine,
+    /// Super-blocks with six-bit fields for local slopes and offsets.
+    SuperBlock6,
+    /// Super-blocks with eight-bit fields for local slopes and offsets.
+    SuperBlock8,
+    /// One FP16 scale per group and a shared non-uniform codebook.
+    NonUniform,
+    /// The non-uniform codebook with eight signed scales per super-block.
+    NonUniformSuperBlock,
+}
+
 /// The variants of the AArch64 vector GEMM, each a measurement arm; the
 /// default is the kernel as first written. Part of the kernel cache key.
 ///
@@ -160,12 +178,61 @@ pub struct NeonOptions {
     /// With `w_int8`, the weights are 4-bit (`jit/int8.rs`): two signed nibbles per byte, group of
     /// 32, f32 scale per row and group; `gemm_q4.rs`. The activations stay int8.
     pub w_q4: bool,
+    /// Experimental CPU Q4 format with BF16 scales in the packed buffer.
+    pub q4_packed_bf16_scale: bool,
+    /// Affine Q4 with independently encoded FP16 scale and minimum.
+    pub q4_affine: bool,
+    /// Store the affine scale and minimum in BF16. Requires affine Q4.
+    pub q4_affine_bf16: bool,
+    /// Apply the activation scale after combining both affine terms on AVX-512.
+    pub q4_affine_scale_last: bool,
+    /// Q4 affine super-blocks with eight-bit scale and minimum fields.
+    pub q4_super8: bool,
+    /// Q4 table indices with g32 FP16 scales.
+    pub q4_table: bool,
+    /// Real Q4 group width selected for this kernel (32 by default).
+    pub q4_packed_group: u8,
+    /// Real Q4 group overrides keyed by matrix shape when packing a model.
+    pub q4_packed_shapes: [(u32, u32, u8); 8],
+    /// Packed INT8 weight scales are BF16; activation scales stay F32.
+    pub int8_packed_bf16_scale: bool,
     /// With `w_q4`, the scale of a group is `signed_max / -8` (the `Q4_0` rule of ggml: the
     /// extreme value lands on the code −8), the default (grid 8); false, `absmax / 7` (grid 7,
     /// `--q4-grid7`).
     pub q4_grid8: bool,
     /// With `w_q4`, the language head (more than 100 000 rows) stays int8.
     pub q4_head_int8: bool,
+    /// With `w_q4` (or `w4_sim`), the scale of each group is searched (plan M1, `q4_weighted_scale`:
+    /// 38 tries, same storage) under an error weight without data: 0 the grid (default), 1 all
+    /// weights equal (`--q4-search-mse`), 2 `w²` (`--q4-search-w2`, the rule of IQ4_NL without
+    /// imatrix), 3 `σ + |w|` (`--q4-search-sw`, the rule of Q4_K). Measurement: the bytes change.
+    pub q4_search: u8,
+    /// Measurement-only candidate loss. 0 is M1 squared error, 1 is |e|^0.5, 2 is |e|^0.75.
+    pub q4_robust_loss: u8,
+    /// Measurement-only Qwen3.5 input norm importance: 0 off, 1 exclude head, 2 include head.
+    pub q4_norm_importance: u8,
+    /// Worker limit for packing a Q4 projection with more than 100,000 rows.
+    pub q4_pack_threads: usize,
+    /// Measurement only, with `w4_sim`: the group size of the simulated 4-bit weights (0 or 32: the
+    /// real one; 16 or 64: plan D5 / D6, the scale stays one per group and per row).
+    pub q4_sim_group: u8,
+    /// Measurement-only shape overrides for the heterogeneous group-size sweep (n, k, group).
+    /// A zero group denotes an unused entry, 8 selects W8A16 with groups of 32.
+    pub q4_sim_shapes: [(u32, u32, u8); 8],
+    /// Measurement only, with `w4_sim`: the storage of the scale, rounded after the codes are chosen
+    /// (0 f32, the real one; 1 f16 (plan D1); 2 bf16). Same codes, the scale dequantizes them.
+    pub q4_scale_fmt: u8,
+    /// Alternate measurement-only disposition for the simulated weights.
+    pub q4_sim_layout: Q4SimLayout,
+    /// Worker limit for quantizing the alternate simulated dispositions.
+    pub q4_sim_layout_threads: usize,
+    /// Measurement only (`hkld --w4-sim`): the projections that `--q4` would pack in 4 bits are
+    /// quantized by the same rule, then **dequantized back to bf16** at load, and run on the bf16
+    /// path with float activations. It isolates the error of the weights from that of the int8
+    /// activations. Not a serving mode (bf16 sizes, bf16 speed).
+    pub w4_sim: bool,
+    /// Measurement-only symmetric g32 reference: 0 uses Q4, 6 or 8 selects W6A16 or W8A16.
+    pub w4_sim_reference_bits: u8,
     /// x86-64: emit the int8 / Q4 kernel in **SSE4.2 only** (`gemm_int8_sse42.rs`, `vpdpbusd`
     /// emulated with `pmaddubsw`/`pmaddwd`), for a CPU without AVX. Forced by `--q4-sse42` /
     /// `--int8-sse42`; ignored off x86.
@@ -173,6 +240,12 @@ pub struct NeonOptions {
     /// x86-64, with `w_q4`: the form of the Q4 scales (`jit::int8::q4_s16`): 0 f32, 1 or 2 their
     /// high 16 bits (`int8::Q4_S16_GROUP_BYTES`). Set per shape by the plan.
     pub q4_s16: u8,
+}
+
+impl NeonOptions {
+    pub(crate) fn packed_scale_bf16(&self) -> bool {
+        if self.w_q4 { self.q4_packed_bf16_scale } else { self.int8_packed_bf16_scale }
+    }
 }
 
 impl Default for NeonOptions {
@@ -190,10 +263,30 @@ impl Default for NeonOptions {
             a_packed: false,
             w_int8: false,
             w_q4: false,
+            q4_packed_bf16_scale: false,
+            q4_affine: false,
+            q4_affine_bf16: false,
+            q4_affine_scale_last: false,
+            q4_super8: false,
+            q4_table: false,
+            q4_packed_group: 32,
+            q4_packed_shapes: [(0, 0, 0); 8],
+            int8_packed_bf16_scale: false,
             w_sse42: false,
             q4_s16: 0,
             q4_grid8: true,
             q4_head_int8: false,
+            q4_search: 0,
+            q4_robust_loss: 0,
+            q4_norm_importance: 0,
+            q4_pack_threads: 1,
+            q4_sim_group: 0,
+            q4_sim_shapes: [(0, 0, 0); 8],
+            q4_scale_fmt: 0,
+            q4_sim_layout: Q4SimLayout::Uniform,
+            q4_sim_layout_threads: 1,
+            w4_sim: false,
+            w4_sim_reference_bits: 0,
             w_f16: false,
             f16_flush: 16,
             amx_a: AmxF16A::F32,
