@@ -2037,7 +2037,7 @@ pub fn m_out_v(g: MGeom) -> Res<Vec<u8>> {
     // per quad of p)
     add_c(&mut a, X26, X22, (4 * lay.o) as i64);
     madd_c(&mut a, X26, X21, (4 * r * p) as u64, X26);
-    add_c(&mut a, X27, X26, (4 * (lay.v + r * p) - 4 * lay.o) as i64);
+    add_c(&mut a, X27, X26, 4 * ((lay.v + r * p) as i64 - lay.o as i64));
     a.mov(X23, X5);
     a.mov(X7, X6);
     a.mov_imm(X8, (p / 4) as u64);

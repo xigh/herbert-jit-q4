@@ -12,3 +12,7 @@ pub use model::{
     Qwen4Layer, Qwen4Ple, QwenMoe,
 };
 pub use weight::PackedBf16R16Weight;
+
+pub mod gpt_oss;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod gpt_oss_cpu;

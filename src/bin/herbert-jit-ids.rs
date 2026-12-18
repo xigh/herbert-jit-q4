@@ -4,8 +4,8 @@
 //! `herbert-jit-ids MODEL_DIR --ids 1,2,3 [--ids …] [--n 16] [--ctx 2048] [--threads N] [--int8 |
 //! --q4 [--q4-head-int8]] > out.json`
 //!
-//! `--tune ple.ngram=auto|bf16|int8|PATH`: where Qwen4's n-gram rows come from
-//! (`jit::qwen4::open_tables`).
+//! `--tune ple.ngram=auto|bf16|int8|PATH`: where Qwen4's n-gram rows come from (`jit::qwen4::open_tables`).
+//! `--continuation-file FILE`: feed these same tokens after each prompt and time the ordinary decode.
 //!
 //! `--teacher ORACLE.json`: the oracle's prompts, and at step `k` the engine fed the oracle's `k`
 //! first generated tokens (one prefill call each), not its own: per step its top 5 and its logits
@@ -34,6 +34,7 @@ fn run() -> Result<(), String> {
     let (mut prompts, mut n, mut ctx, mut threads): (Vec<Vec<u32>>, usize, usize, usize) =
         (Vec::new(), 16, 2048, 0);
     let mut teacher: Option<serde_json::Value> = None;
+    let mut continuation = None;
     let mut qsa_groups = false;
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a}: a value"));
@@ -123,17 +124,32 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("--prefill-pass: {e}"))?;
                 tuning.kernels.prefill_pass_explicit = true;
             }
-            "--ids-file" => {
+            "--ids-file" | "--continuation-file" => {
                 let path = value()?;
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-                prompts.push(
-                    text.split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|t| !t.is_empty())
-                        .map(|t| t.parse::<u32>().map_err(|e| format!("--ids-file: {e}")))
-                        .collect::<Result<_, _>>()?,
-                );
+                let tokens = text
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.parse::<u32>().map_err(|e| format!("{path}: {e}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if a == "--ids-file" {
+                    prompts.push(tokens);
+                } else {
+                    continuation = Some(tokens);
+                }
             }
             _ => return Err(format!("unknown argument {a}")),
+        }
+    }
+    if let Some(tokens) = &continuation {
+        if tokens.is_empty() || prompts.is_empty() || teacher.is_some() {
+            return Err("--continuation-file requires nonempty tokens and explicit prompts, without --teacher".into());
+        }
+        if prompts
+            .iter()
+            .any(|ids| ids.is_empty() || ids.len().saturating_add(tokens.len()) > ctx)
+        {
+            return Err("Each prompt and its continuation must fit in --ctx".into());
         }
     }
     let t = std::time::Instant::now();
@@ -248,6 +264,37 @@ fn run() -> Result<(), String> {
     let mut decode_step: Option<f64> = None;
     for ids in &prompts {
         e.reset();
+        if let Some(tokens) = &continuation {
+            let t = std::time::Instant::now();
+            let first = e.prefill(ids).map_err(|e| e.to_string())?;
+            let prefill_s = t.elapsed().as_secs_f64();
+            let mut predictions = Vec::with_capacity(tokens.len());
+            let mut remaining = tokens.iter().copied().skip(1);
+            let t = std::time::Instant::now();
+            let steps = e
+                .generate(tokens[0], tokens.len(), &mut |next, _| {
+                    predictions.push(next);
+                    Ok(remaining.next())
+                })
+                .map_err(|e| e.to_string())?;
+            let decode_s = t.elapsed().as_secs_f64();
+            if steps != tokens.len() {
+                return Err(format!(
+                    "Expected {} decode steps, ran {steps}",
+                    tokens.len()
+                ));
+            }
+            eprintln!("[ids] {} prompt tokens, prefill {:.2} tok/s, {steps} forced decode tokens at {:.2} tok/s",
+                ids.len(), ids.len() as f64 / prefill_s, steps as f64 / decode_s);
+            if std::env::var("HERBERT_DECODE_PROFILE")
+                .is_ok_and(|v| v.parse::<usize>().is_ok_and(|k| k >= steps))
+            {
+                e.decode_profile_report(steps, decode_s);
+            }
+            out.push(serde_json::json!({ "prompt_tokens": ids.len(), "forced": tokens,
+                "first": first, "predictions": predictions, "prefill_s": prefill_s, "decode_s": decode_s }));
+            continue;
+        }
         if mtp > 0 {
             let t = std::time::Instant::now();
             let (first, drafts) = e.mtp_prefill(ids).map_err(|e| e.to_string())?;

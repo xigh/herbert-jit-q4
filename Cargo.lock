@@ -428,6 +428,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "memmap2",
+ "rayon",
  "rv",
  "safetensors",
  "serde",

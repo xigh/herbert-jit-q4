@@ -351,3 +351,16 @@ None is needed. `HERBERT_THREADS=N` sets the default worker count (`--threads` w
 ## License
 
 MIT (`LICENSE`). `third_party/arm-optimized-routines` (the algorithm, constants and tables of the vector `exp` and `log` the three emitters write, `src/jit/execution/math_data.rs`) keeps its own license, MIT OR Apache-2.0 WITH LLVM-exception, used under MIT: see its `LICENSE` and `SOURCE.json`.
+
+## Experimental GPT-OSS-20B runner
+
+The standalone MXFP4 runner requires x86-64 Linux with AVX-512F, BW and DQ. It reads a local GPT-OSS-20B checkpoint and tokenizer. The server keeps its existing model selection.
+
+```sh
+cargo build --locked --release --bin herbert-gpt-oss-jit
+target/release/herbert-gpt-oss-jit "$GPT_OSS_DIR" 8 1,2,3 256 16
+```
+
+The arguments after the checkpoint are the thread count, comma-separated token IDs, context capacity and number of tokens to generate. Use `@prompt.txt` instead of IDs to tokenize a raw text file. To compare with the Vulkan runner, pass identical IDs and append a file name to each command for FP32 logits.
+
+For controlled decode timing on models supported by `herbert-jit-ids`, use `--continuation-file FILE` to feed the same continuation after each prompt.
